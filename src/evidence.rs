@@ -107,6 +107,7 @@ pub(crate) fn line_starts(lines: &[&str]) -> Vec<usize> {
 /// Invariant: `starts` must come from `line_starts(lines)` for the same
 /// text. `windowed_evidence` relies on `starts[0] == 0` and on each start
 /// matching its line in `lines`.
+#[derive(Clone, Copy)]
 pub(crate) struct SourceLines<'a> {
     pub(crate) lines: &'a [&'a str],
     pub(crate) starts: &'a [usize],
@@ -195,43 +196,94 @@ fn windowed_evidence(
     lines: SourceLines<'_>,
     location: Option<&Range<usize>>,
 ) -> Option<MutationEvidence> {
-    let source_lines = lines.lines;
-    let source_starts = lines.starts;
     let (range, replacement) = mutation.identity();
-    if source_lines.is_empty() || source_starts.len() != source_lines.len() {
+    let (first, last) = window_bounds(text, lines, &range)?;
+    let (segment, window_end) =
+        window_segment(lines.lines, lines.starts, &range, replacement, first, last);
+    let before_window = &lines.lines[first..=window_end];
+    let after_window: Vec<&str> = segment.split_inclusive('\n').collect();
+    let changes = window_changes(before_window, &after_window, first)?;
+    Some(MutationEvidence {
+        source: source.to_path_buf(),
+        line: changes.first_line,
+        stable_id: stable_mutant_id(source_name, mutator, &changes, location),
+        blacklist_checksum: blacklist_checksum(&changes, location),
+        diff: unified_diff(source_name, &changes),
+    })
+}
+
+/// Returns the first and last line indices that touch `range`.
+///
+/// Returns `None` when the line index does not match the lines or when the
+/// range cannot be covered by a window.
+fn window_bounds(
+    text: &str,
+    lines: SourceLines<'_>,
+    range: &Range<usize>,
+) -> Option<(usize, usize)> {
+    if lines.lines.is_empty() || lines.starts.len() != lines.lines.len() {
         return None;
     }
-    if range.start > range.end
-        || range.end > text.len()
-        || !text.is_char_boundary(range.start)
-        || !text.is_char_boundary(range.end)
-    {
+    if !valid_mutation_range(text, range) {
         return None;
     }
-    if range.start == text.len() && text.ends_with('\n') {
-        return None;
-    }
-    let line_of = |byte: usize| source_starts.partition_point(|start| *start <= byte) - 1;
+    let line_of = |byte: usize| lines.starts.partition_point(|start| *start <= byte) - 1;
     let first = line_of(range.start);
     let last = if range.end == range.start {
         first
     } else {
         line_of(range.end - 1)
     };
-    let head = &source_lines[first][..range.start - source_starts[first]];
-    let tail = &source_lines[last][range.end - source_starts[last]..];
+    Some((first, last))
+}
+
+/// Checks that `range` is a valid replacement range in `text` that a
+/// window can cover.
+fn valid_mutation_range(text: &str, range: &Range<usize>) -> bool {
+    range.start <= range.end
+        && range.end <= text.len()
+        && text.is_char_boundary(range.start)
+        && text.is_char_boundary(range.end)
+        && !(range.start == text.len() && text.ends_with('\n'))
+}
+
+/// Builds the mutated text for lines `first` through `last`.
+///
+/// When the segment does not end with a newline, the next source line is
+/// appended so a merge with that line stays inside the window. Returns the
+/// segment and the last line index in the window.
+fn window_segment(
+    lines: &[&str],
+    starts: &[usize],
+    range: &Range<usize>,
+    replacement: &str,
+    first: usize,
+    last: usize,
+) -> (String, usize) {
+    let head = &lines[first][..range.start - starts[first]];
+    let tail = &lines[last][range.end - starts[last]..];
     let mut segment = String::with_capacity(head.len() + replacement.len() + tail.len() + 64);
     segment.push_str(head);
     segment.push_str(replacement);
     segment.push_str(tail);
     let mut window_end = last;
-    if !segment.ends_with('\n') && window_end + 1 < source_lines.len() {
-        segment.push_str(source_lines[window_end + 1]);
+    if !segment.ends_with('\n') && window_end + 1 < lines.len() {
+        segment.push_str(lines[window_end + 1]);
         window_end += 1;
     }
-    let before_window = &source_lines[first..=window_end];
-    let after_window: Vec<&str> = segment.split_inclusive('\n').collect();
-    let prefix = shared_prefix(before_window, &after_window);
+    (segment, window_end)
+}
+
+/// Computes the changed lines inside a window.
+///
+/// Returns `None` when the shared prefix or suffix reaches a window edge,
+/// because the changed lines may extend past the window.
+fn window_changes<'a>(
+    before_window: &'a [&'a str],
+    after_window: &'a [&'a str],
+    first: usize,
+) -> Option<ChangedLines<'a>> {
+    let prefix = shared_prefix(before_window, after_window);
     let suffix = shared_suffix(&before_window[prefix..], &after_window[prefix..]);
     if prefix == before_window.len()
         || prefix == after_window.len()
@@ -240,17 +292,10 @@ fn windowed_evidence(
     {
         return None;
     }
-    let changes = ChangedLines {
+    Some(ChangedLines {
         before: &before_window[prefix..before_window.len() - suffix],
         after: &after_window[prefix..after_window.len() - suffix],
         first_line: first + 1,
-    };
-    Some(MutationEvidence {
-        source: source.to_path_buf(),
-        line: changes.first_line,
-        stable_id: stable_mutant_id(source_name, mutator, &changes, location),
-        blacklist_checksum: blacklist_checksum(&changes, location),
-        diff: unified_diff(source_name, &changes),
     })
 }
 
