@@ -1939,12 +1939,14 @@ fn mutation_plan(
             continue;
         }
         let lines: Vec<&str> = text.split_inclusive('\n').collect();
+        let starts = crate::evidence::line_starts(&lines);
         workspaces.push(workspace.clone());
         let scope = CandidateScope {
             workspace: &workspace,
             source: &source,
             text: &text,
             lines: &lines,
+            line_starts: &starts,
             filter: &source_filter,
             parsed: parsed.as_ref(),
             changed_lines,
@@ -2691,6 +2693,7 @@ struct CandidateScope<'a> {
     source: &'a Path,
     text: &'a str,
     lines: &'a [&'a str],
+    line_starts: &'a [usize],
     filter: &'a SourceFilter,
     parsed: Option<&'a syn::File>,
     changed_lines: Option<&'a ChangedLines>,
@@ -2795,7 +2798,10 @@ fn mutation_evidence_at(
         name,
         mutation,
         scope.text,
-        scope.lines,
+        crate::evidence::SourceLines {
+            lines: scope.lines,
+            starts: scope.line_starts,
+        },
         location,
     )
     .map_err(run_error)
@@ -3412,8 +3418,8 @@ fn wait_for_process(
     timeout: Duration,
 ) -> Result<ProcessOutcome, RunError> {
     let started = Instant::now();
-    let mut interval = Duration::from_millis(5);
-    let max_interval = Duration::from_millis(100);
+    let mut interval = Duration::from_millis(1);
+    let max_interval = Duration::from_millis(5);
     loop {
         if let Some(status) = child.try_wait()? {
             return Ok(ProcessOutcome::Exited(status));
