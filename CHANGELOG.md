@@ -8,6 +8,10 @@ This file records important user changes.
 
 - Public typed stable mutant IDs, blacklist checksums, mutation evidence, and blacklist loading.
 
+### Fixed
+
+- Planning is faster on large source files. Evidence generation now reads only the source lines that touch a mutant. It copied and split the full source text for each mutant before this change. Mutant results do not change. See `docs/performance/poll-and-evidence-window.md` for measurements.
+
 ## 0.2.1 — 2026-09-30
 
 A compatible fix release. The public library interface does not change.

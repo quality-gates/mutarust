@@ -76,15 +76,41 @@ pub fn mutation_evidence(
         return Err("mutation range is invalid for source text".to_owned());
     }
     let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let starts = line_starts(&lines);
     mutation_evidence_internal(
         root,
         source,
         mutator,
         mutation,
         text,
-        &lines,
+        SourceLines {
+            lines: &lines,
+            starts: &starts,
+        },
         repeated.then_some(&range),
     )
+}
+
+/// Returns the byte offset of the start of each line.
+pub(crate) fn line_starts(lines: &[&str]) -> Vec<usize> {
+    let mut starts = Vec::with_capacity(lines.len());
+    let mut offset = 0;
+    for line in lines {
+        starts.push(offset);
+        offset += line.len();
+    }
+    starts
+}
+
+/// Source lines with the byte offset of the start of each line.
+///
+/// Invariant: `starts` must come from `line_starts(lines)` for the same
+/// text. `windowed_evidence` relies on `starts[0] == 0` and on each start
+/// matching its line in `lines`.
+#[derive(Clone, Copy)]
+pub(crate) struct SourceLines<'a> {
+    pub(crate) lines: &'a [&'a str],
+    pub(crate) starts: &'a [usize],
 }
 
 pub(crate) fn mutation_evidence_internal(
@@ -93,7 +119,7 @@ pub(crate) fn mutation_evidence_internal(
     mutator: &str,
     mutation: &Mutation,
     text: &str,
-    source_lines: &[&str],
+    source_lines: SourceLines<'_>,
     location: Option<&Range<usize>>,
 ) -> Result<MutationEvidence, String> {
     let source = source
@@ -106,6 +132,18 @@ pub(crate) fn mutation_evidence_internal(
             )
         })?;
     let source_name = portable_path(&source);
+    if let Some(evidence) = windowed_evidence(
+        &source,
+        &source_name,
+        mutator,
+        mutation,
+        text,
+        source_lines,
+        location,
+    ) {
+        return Ok(evidence);
+    }
+    let source_lines = source_lines.lines;
     let mutant = mutation.apply(text);
     let after_lines: Vec<&str> = match &mutant {
         Some(m) => m.split_inclusive('\n').collect(),
@@ -137,6 +175,110 @@ pub(crate) fn mutation_evidence_internal(
         stable_id,
         blacklist_checksum,
         diff,
+    })
+}
+
+/// Builds evidence from only the lines that touch the mutation range.
+///
+/// The caller falls back to the full-text computation when the shared
+/// prefix or suffix reaches a window edge, so both paths return the same
+/// changed lines. Returns `None` for ranges that the window cannot cover.
+fn windowed_evidence(
+    source: &Path,
+    source_name: &str,
+    mutator: &str,
+    mutation: &Mutation,
+    text: &str,
+    lines: SourceLines<'_>,
+    location: Option<&Range<usize>>,
+) -> Option<MutationEvidence> {
+    let (range, replacement) = mutation.identity();
+    let (first, last) = window_bounds(text, lines, &range)?;
+    let (segment, window_end) =
+        window_segment(lines.lines, lines.starts, &range, replacement, first, last);
+    let before_window = &lines.lines[first..=window_end];
+    let after_window: Vec<&str> = segment.split_inclusive('\n').collect();
+    let changes = window_changes(before_window, &after_window, first)?;
+    Some(MutationEvidence {
+        source: source.to_path_buf(),
+        line: changes.first_line,
+        stable_id: stable_mutant_id(source_name, mutator, &changes, location),
+        blacklist_checksum: blacklist_checksum(&changes, location),
+        diff: unified_diff(source_name, &changes),
+    })
+}
+
+/// Returns the first and last line indices that touch `range`.
+///
+/// Returns `None` when the line index does not match the lines or when the
+/// range cannot be covered by a window.
+fn window_bounds(
+    text: &str,
+    lines: SourceLines<'_>,
+    range: &Range<usize>,
+) -> Option<(usize, usize)> {
+    if lines.lines.is_empty() || lines.starts.len() != lines.lines.len() {
+        return None;
+    }
+    text.get(range.clone())?;
+    if range.start == text.len() && text.ends_with('\n') {
+        return None;
+    }
+    let line_of = |byte: usize| lines.starts.partition_point(|start| *start <= byte) - 1;
+    let first = line_of(range.start);
+    let last = if range.end == range.start {
+        first
+    } else {
+        line_of(range.end - 1)
+    };
+    Some((first, last))
+}
+
+/// Builds the mutated text for lines `first` through `last`.
+///
+/// When the segment does not end with a newline, the next source line is
+/// appended so a merge with that line stays inside the window. Returns the
+/// segment and the last line index in the window.
+fn window_segment(
+    lines: &[&str],
+    starts: &[usize],
+    range: &Range<usize>,
+    replacement: &str,
+    first: usize,
+    last: usize,
+) -> (String, usize) {
+    let head = &lines[first][..range.start - starts[first]];
+    let tail = &lines[last][range.end - starts[last]..];
+    let mut segment = String::with_capacity(head.len() + replacement.len() + tail.len());
+    segment.push_str(head);
+    segment.push_str(replacement);
+    segment.push_str(tail);
+    let mut window_end = last;
+    if !segment.ends_with('\n') && window_end + 1 < lines.len() {
+        segment.push_str(lines[window_end + 1]);
+        window_end += 1;
+    }
+    (segment, window_end)
+}
+
+/// Computes the changed lines inside a window.
+///
+/// Returns `None` when the shared prefix or suffix reaches a window edge,
+/// because the changed lines may extend past the window.
+fn window_changes<'a>(
+    before_window: &'a [&'a str],
+    after_window: &'a [&'a str],
+    first: usize,
+) -> Option<ChangedLines<'a>> {
+    let prefix = shared_prefix(before_window, after_window);
+    let suffix = shared_suffix(&before_window[prefix..], &after_window[prefix..]);
+    if prefix + suffix == before_window.len().min(after_window.len()) {
+        return None;
+    }
+    Some(ChangedLines {
+        before: &before_window[prefix..before_window.len() - suffix],
+        after: &after_window[prefix..after_window.len() - suffix],
+        first_line: first + 1,
     })
 }
 
@@ -254,8 +396,8 @@ mod tests {
     use crate::Mutation;
 
     use super::{
-        MutationEvidence, StableMutantId, append_location, mutation_evidence_internal,
-        mutation_line,
+        MutationEvidence, SourceLines, StableMutantId, append_location, line_starts,
+        mutation_evidence_internal, mutation_line,
     };
 
     fn evidence_for_text(
@@ -266,7 +408,130 @@ mod tests {
         text: &str,
     ) -> Result<MutationEvidence, String> {
         let lines: Vec<&str> = text.split_inclusive('\n').collect();
-        mutation_evidence_internal(source_root, source, mutator, mutation, text, &lines, None)
+        let starts = line_starts(&lines);
+        mutation_evidence_internal(
+            source_root,
+            source,
+            mutator,
+            mutation,
+            text,
+            SourceLines {
+                lines: &lines,
+                starts: &starts,
+            },
+            None,
+        )
+    }
+
+    #[test]
+    fn window_bounds_use_byte_offsets_and_exclude_the_end() {
+        let text = "é\r\nb\nc";
+        let lines = ["é\r\n", "b\n", "c"];
+        let starts = line_starts(&lines);
+        assert_eq!(starts, [0, 4, 6]);
+        let index = SourceLines {
+            lines: &lines,
+            starts: &starts,
+        };
+        for (range, expected) in [
+            (0..1, None),
+            (1..2, None),
+            (0..4, Some((0, 0))),
+            (4..4, Some((1, 1))),
+            (4..6, Some((1, 1))),
+            (3..5, Some((0, 1))),
+            (6..7, Some((2, 2))),
+            (7..7, Some((2, 2))),
+            (7..8, None),
+        ] {
+            assert_eq!(super::window_bounds(text, index, &range), expected);
+        }
+        let short = SourceLines {
+            starts: &starts[..2],
+            ..index
+        };
+        assert_eq!(super::window_bounds(text, short, &(0..2)), None);
+        assert_eq!(
+            super::window_bounds(
+                "é\r\nb\n",
+                SourceLines {
+                    lines: &lines[..2],
+                    starts: &starts[..2],
+                },
+                &(6..6)
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn window_segment_includes_the_next_line_only_when_joined() {
+        let lines = ["a\n", "bc\n", "end"];
+        let starts = line_starts(&lines);
+        for (range, replacement, first, expected, last) in [
+            (1..2, "", 0, "abc\n", 1),
+            (4..5, "!", 1, "bc!end", 2),
+            (2..3, "x", 1, "xc\n", 1),
+            (5..6, "", 2, "nd", 2),
+        ] {
+            let segment = super::window_segment(&lines, &starts, &range, replacement, first, first);
+            assert_eq!(segment, (expected.to_owned(), last));
+        }
+    }
+
+    #[test]
+    fn window_changes_reject_ambiguous_insertions_and_deletions() {
+        let short = ["a\n", "b\n"];
+        let long = ["a\n", "x\n", "b\n"];
+        assert!(super::window_changes(&short, &long, 0).is_none());
+        assert!(super::window_changes(&long, &short, 0).is_none());
+        let other = ["a\n", "y\n", "b\n"];
+        let changes = super::window_changes(&long, &other, 3).expect("one changed line");
+        assert_eq!(changes.before, ["x\n"]);
+        assert_eq!(changes.after, ["y\n"]);
+        assert_eq!(changes.first_line, 4);
+    }
+
+    #[test]
+    fn evidence_matches_full_text_for_all_small_edit_ranges() {
+        let root = Path::new("src");
+        let path = Path::new("src/lib.rs");
+        for text in ["", "a\na\n", "é\r\nβ\nz", "x\n\ny\n"] {
+            let lines: Vec<_> = text.split_inclusive('\n').collect();
+            // Omit the index to force the full-text fallback for the reference result.
+            let full = SourceLines {
+                lines: &lines,
+                starts: &[],
+            };
+            for start in 0..=text.len() {
+                for end in start..=text.len() {
+                    if text.get(start..end).is_none() {
+                        continue;
+                    }
+                    for replacement in ["", "x", "\n", "a\nb", "é\r\n"] {
+                        let range = start..end;
+                        let edit = Mutation::new(range.clone(), replacement);
+                        let expected = mutation_evidence_internal(
+                            root,
+                            path,
+                            "edit",
+                            &edit,
+                            text,
+                            full,
+                            Some(&range),
+                        )
+                        .unwrap();
+                        let actual =
+                            super::mutation_evidence(root, path, "edit", &edit, text, true);
+                        assert_eq!(
+                            actual.unwrap(),
+                            expected,
+                            "{text:?} {range:?} {replacement:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -347,13 +612,17 @@ mod tests {
         let second_mutation = Mutation::new(second_start..second_end, "");
         let second_range = second_mutation.identity().0;
         let lines: Vec<&str> = source.split_inclusive('\n').collect();
+        let starts = line_starts(&lines);
         let first = mutation_evidence_internal(
             Path::new("workspace"),
             Path::new("workspace/checked/src/lib.rs"),
             "statement/remove",
             &first_mutation,
             source,
-            &lines,
+            SourceLines {
+                lines: &lines,
+                starts: &starts,
+            },
             None,
         )
         .expect("first mutation evidence must be generated");
@@ -363,7 +632,10 @@ mod tests {
             "statement/remove",
             &second_mutation,
             source,
-            &lines,
+            SourceLines {
+                lines: &lines,
+                starts: &starts,
+            },
             Some(&second_range),
         )
         .expect("second mutation evidence must be generated");
