@@ -849,16 +849,15 @@ fn write_baseline(path: &std::path::Path, run: &mutarust::MutationRun) -> io::Re
     }
 }
 
-fn print_dry_run(run: &mutarust::MutationRun) -> io::Result<ExitCode> {
+fn print_dry_run(run: &mutarust::MutationRun) -> io::Result<()> {
     writeln!(
         io::stdout().lock(),
         "Total: {} mutation(s) would be generated. No files written, no tests run.",
         run.total()
-    )?;
-    Ok(ExitCode::SUCCESS)
+    )
 }
 
-fn print_generated_mutants(run: &mutarust::MutationRun) -> io::Result<ExitCode> {
+fn print_generated_mutants(run: &mutarust::MutationRun) -> io::Result<()> {
     let mut stdout = io::stdout().lock();
     for result in run.results() {
         print_result_details(&mut stdout, result)?;
@@ -867,8 +866,7 @@ fn print_generated_mutants(run: &mutarust::MutationRun) -> io::Result<ExitCode> 
     writeln!(
         stdout,
         "No tests run. Generated mutations are in the mutation areas above."
-    )?;
-    Ok(ExitCode::SUCCESS)
+    )
 }
 
 fn selection_error(path: Option<&std::path::Path>, error: &mutarust::ConfigurationError) -> String {

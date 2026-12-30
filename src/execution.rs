@@ -1346,370 +1346,6 @@ fn selected_mutation_plan(
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use std::fs;
-    use std::path::PathBuf;
-    use std::time::Duration;
-
-    use super::{
-        DisplayFilter, MutationResult, MutationRun, MutationState, adaptive_timeout,
-        cargo_build_jobs, cargo_failure_is_compile,
-    };
-
-    #[test]
-    fn artifact_prefixes_include_only_selected_manifests_and_the_fallback() {
-        struct Fixture(PathBuf);
-        impl Drop for Fixture {
-            fn drop(&mut self) {
-                let _ = fs::remove_dir_all(&self.0);
-            }
-        }
-        let fixture = Fixture(
-            fs::canonicalize(std::env::temp_dir())
-                .unwrap()
-                .join(format!(
-                    "mutarust-prefixes-{}-{}",
-                    std::process::id(),
-                    std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap()
-                        .as_nanos()
-                )),
-        );
-        fs::create_dir_all(fixture.0.join("first/src")).unwrap();
-        fs::create_dir_all(fixture.0.join("second/src")).unwrap();
-        fs::write(
-            fixture.0.join("Cargo.toml"),
-            "[workspace]\nmembers = [\"first\", \"second\"]\nresolver = \"2\"\n",
-        )
-        .unwrap();
-        fs::write(
-            fixture.0.join("first/Cargo.toml"),
-            "[package]\nname = \"first-package\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\nname = \"custom_lib\"\n[[bin]]\nname = \"tool-bin\"\npath = \"src/main.rs\"\n",
-        )
-        .unwrap();
-        fs::write(fixture.0.join("first/src/lib.rs"), "").unwrap();
-        fs::write(fixture.0.join("first/src/main.rs"), "fn main() {}\n").unwrap();
-        fs::write(
-            fixture.0.join("second/Cargo.toml"),
-            "[package]\nname = \"second-package\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
-        )
-        .unwrap();
-        fs::write(fixture.0.join("second/src/lib.rs"), "").unwrap();
-        let metadata = cargo_metadata::MetadataCommand::new()
-            .manifest_path(fixture.0.join("Cargo.toml"))
-            .no_deps()
-            .exec()
-            .unwrap();
-        let manifest = fixture.0.join("first/Cargo.toml");
-        let package = super::CargoPackage {
-            manifest: manifest.clone(),
-            name: "fallback-package".to_owned(),
-        };
-        let prefixes =
-            super::target_artifact_prefixes(&metadata, &[manifest.clone(), manifest], &package);
-        assert_eq!(
-            prefixes,
-            [
-                "custom_lib",
-                "fallback-package",
-                "fallback_package",
-                "first-package",
-                "first_package",
-                "libcustom_lib",
-                "libfallback-package",
-                "libfallback_package",
-                "libfirst-package",
-                "libfirst_package",
-                "libtool-bin",
-                "libtool_bin",
-                "tool-bin",
-                "tool_bin",
-            ]
-        );
-        assert_eq!(
-            super::target_artifact_prefixes(&metadata, &[], &package),
-            [
-                "fallback-package",
-                "fallback_package",
-                "libfallback-package",
-                "libfallback_package"
-            ]
-        );
-    }
-
-    #[test]
-    fn cargo_build_jobs_divides_cpus_across_workers() {
-        let cpus = cargo_build_jobs(1);
-        assert!(cpus >= 1);
-        assert_eq!(cargo_build_jobs(cpus), 1);
-        assert_eq!(cargo_build_jobs(usize::MAX), 1);
-        if cpus >= 2 {
-            assert_eq!(cargo_build_jobs(2), cpus / 2);
-        }
-    }
-
-    #[test]
-    fn display_filter_honours_silent_quiet_and_every_status_letter() {
-        let silent = DisplayFilter {
-            silent: true,
-            quiet: true,
-            output_statuses: Some("kesnx".to_owned()),
-        };
-        for state in [
-            MutationState::Killed,
-            MutationState::Escaped,
-            MutationState::Skipped,
-            MutationState::NotCovered,
-            MutationState::Errored,
-        ] {
-            assert!(!silent.shows(state), "silent hides {state:?}");
-        }
-
-        let quiet = DisplayFilter {
-            quiet: true,
-            ..DisplayFilter::default()
-        };
-        assert!(quiet.shows(MutationState::Escaped));
-        assert!(!quiet.shows(MutationState::Killed));
-
-        let letters = DisplayFilter {
-            output_statuses: Some("ksnx".to_owned()),
-            quiet: true,
-            ..DisplayFilter::default()
-        };
-        assert!(letters.shows(MutationState::Killed));
-        assert!(letters.shows(MutationState::Skipped));
-        assert!(letters.shows(MutationState::NotCovered));
-        assert!(letters.shows(MutationState::Errored));
-        assert!(
-            !letters.shows(MutationState::Escaped),
-            "output_statuses overrides quiet and can hide escaped"
-        );
-    }
-
-    #[test]
-    fn mutation_score_uses_the_parity_states() {
-        let run = MutationRun {
-            results: [
-                MutationState::Killed,
-                MutationState::Escaped,
-                MutationState::Errored,
-                MutationState::NotCovered,
-                MutationState::Skipped,
-            ]
-            .into_iter()
-            .map(test_result)
-            .collect(),
-            has_coverage: true,
-        };
-
-        assert_eq!(run.mutation_score(), 3.0 / 5.0);
-        assert_eq!(run.covered_mutation_score(), 3.0 / 4.0);
-        let summaries = run.mutator_summaries();
-        assert_eq!(summaries.len(), 1);
-        assert_eq!(summaries[0].killed, 2);
-        assert_eq!(summaries[0].escaped, 1);
-        assert_eq!(summaries[0].skipped, 1);
-        assert_eq!(summaries[0].total, 4);
-    }
-
-    #[test]
-    fn covered_score_is_zero_without_a_coverage_map() {
-        let run = MutationRun {
-            results: vec![test_result(MutationState::Killed)],
-            has_coverage: false,
-        };
-
-        assert_eq!(run.covered_mutation_score(), 0.0);
-    }
-
-    #[test]
-    fn adaptive_timeout_has_a_duration_limit() {
-        assert_eq!(
-            adaptive_timeout(Duration::ZERO, Some(f64::MAX), Duration::from_secs(1),),
-            Duration::from_secs(u64::MAX)
-        );
-    }
-
-    #[test]
-    fn wait_for_process_detects_exit_status() {
-        #[cfg(windows)]
-        let mut command = {
-            let mut cmd = std::process::Command::new("cmd");
-            cmd.args(["/C", "exit 0"]);
-            cmd
-        };
-        #[cfg(not(windows))]
-        let mut command = std::process::Command::new("true");
-        let mut child = super::ProcessChild::new(command.spawn().expect("command must spawn"));
-        let outcome = super::wait_for_process(&mut child, Duration::from_secs(5))
-            .expect("wait_for_process must succeed");
-        assert!(matches!(
-            outcome,
-            super::ProcessOutcome::Exited(status) if status.success()
-        ));
-    }
-
-    #[test]
-    fn is_crate_target_entry_distinguishes_crate_and_dependency_artifacts() {
-        let prefixes = vec![
-            "mutarust".to_string(),
-            "libmutarust".to_string(),
-            "install_smoke".to_string(),
-        ];
-        assert!(super::is_crate_target_entry(
-            "mutarust-c78832d192c04bb5",
-            &prefixes
-        ));
-        assert!(super::is_crate_target_entry(
-            "libmutarust-c78832d192c04bb5.rlib",
-            &prefixes
-        ));
-        assert!(super::is_crate_target_entry(
-            "mutarust-c78832d192c04bb5.d",
-            &prefixes
-        ));
-        assert!(super::is_crate_target_entry(
-            "install_smoke-328d3868fd379d88",
-            &prefixes
-        ));
-        assert!(!super::is_crate_target_entry("syn-2.0.119", &prefixes));
-        assert!(!super::is_crate_target_entry(
-            "libserde-1.0.229.rlib",
-            &prefixes
-        ));
-        assert!(!super::is_crate_target_entry("quote-1.0.47", &prefixes));
-    }
-
-    #[test]
-    fn clone_target_profile_symlinks_dependencies_and_copies_crate_artifacts() {
-        let template =
-            super::TemporaryWorkspace::create().expect("template workspace must be created");
-        let target_debug = template.path().join("target").join("debug");
-        let deps = target_debug.join("deps");
-        let fingerprint = target_debug.join(".fingerprint");
-        fs::create_dir_all(&deps).expect("deps dir must exist");
-        fs::create_dir_all(&fingerprint).expect("fingerprint dir must exist");
-
-        fs::write(deps.join("libsyn-123.rlib"), b"syn-data").expect("write syn");
-        fs::write(deps.join("libmutarust-456.rlib"), b"mutarust-data").expect("write mutarust");
-        fs::create_dir(fingerprint.join("syn-123")).expect("syn fingerprint dir");
-        fs::create_dir(fingerprint.join("mutarust-456")).expect("mutarust fingerprint dir");
-
-        let dest =
-            super::TemporaryWorkspace::create().expect("destination workspace must be created");
-        let dest_debug = dest.path().join("target").join("debug");
-        fs::create_dir_all(&dest_debug).expect("dest debug dir must exist");
-
-        let prefixes = vec!["mutarust".to_string(), "libmutarust".to_string()];
-        super::clone_target_profile(&target_debug, &dest_debug, &prefixes)
-            .expect("clone profile must succeed");
-
-        let syn_meta = fs::symlink_metadata(dest_debug.join("deps").join("libsyn-123.rlib"))
-            .expect("syn symlink metadata");
-        assert!(syn_meta.file_type().is_symlink());
-
-        let muta_meta = fs::symlink_metadata(dest_debug.join("deps").join("libmutarust-456.rlib"))
-            .expect("mutarust copy metadata");
-        assert!(muta_meta.file_type().is_file());
-
-        let syn_fp_meta = fs::symlink_metadata(dest_debug.join(".fingerprint").join("syn-123"))
-            .expect("syn fp metadata");
-        assert!(syn_fp_meta.file_type().is_symlink());
-
-        let muta_fp_meta =
-            fs::symlink_metadata(dest_debug.join(".fingerprint").join("mutarust-456"))
-                .expect("mutarust fp metadata");
-        assert!(muta_fp_meta.file_type().is_dir());
-        assert!(!muta_fp_meta.file_type().is_symlink());
-    }
-
-    #[test]
-    fn remove_non_target_entries_keeps_the_cargo_target_directory() {
-        let temporary =
-            super::TemporaryWorkspace::create().expect("temporary workspace must be created");
-        let target = temporary.path().join("target");
-        fs::create_dir_all(&target).expect("target directory must be created");
-        fs::write(target.join("cache"), b"build artifact")
-            .expect("target artifact must be written");
-        fs::write(temporary.path().join("created-by-test"), b"test output")
-            .expect("test output must be written");
-
-        super::remove_non_target_entries(temporary.path())
-            .expect("workspace entries must be removed");
-
-        assert_eq!(
-            fs::read(target.join("cache")).expect("target artifact must remain"),
-            b"build artifact"
-        );
-        assert!(!temporary.path().join("created-by-test").exists());
-    }
-
-    fn test_result(state: MutationState) -> MutationResult {
-        MutationResult {
-            source: PathBuf::from("src/lib.rs"),
-            source_root: PathBuf::new(),
-            stable_id: "a".repeat(32),
-            blacklist_checksum: "b".repeat(32),
-            line: 1,
-            mutator: "conditional/bool-literal".to_owned(),
-            diff: String::new(),
-            state,
-            error: None,
-        }
-    }
-
-    #[test]
-    fn classifies_a_crashed_test_run_as_a_run_time_failure() {
-        // Captured from a `cargo test` run whose test binary aborted with a
-        // stack overflow before libtest printed its summary.
-        let stack_overflow = "\
-    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.83s
-     Running unittests src/lib.rs (target/debug/deps/counter-322173e80bbcfea2)
-
-running 1 test
-test tests::counts ...
-thread 'tests::counts' has overflowed its stack
-fatal runtime error: stack overflow
-error: test failed, to rerun pass `--lib`
-
-Caused by:
-  process didn't exit successfully: \
-             `target/debug/deps/counter-322173e80bbcfea2` (signal: 6, SIGABRT: process abort signal)";
-        assert!(
-            !cargo_failure_is_compile(stack_overflow),
-            "a crashed test binary ran the mutant, so it is not a compile failure"
-        );
-
-        // Captured from a `cargo test` run whose test binary failed one
-        // assertion and printed the normal failure summary.
-        let assertion_failure = "\
-running 1 test
-test joins ... FAILED
-
-failures:
-    joins
-
-test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
-
-error: test failed, to rerun pass `--test detect`";
-        assert!(!cargo_failure_is_compile(assertion_failure));
-
-        // Captured from a `cargo test` run that could not build the mutant.
-        let compile_failure = "\
-error[E0308]: mismatched types
- --> src/lib.rs:1:46
-  |
-1 | pub fn joined() -> String { \"a\".to_owned() + \"b\".to_owned() }
-  |                                              ^^^^^^^^^^^^^^ expected `&str`, found `String`
-  |
-error: could not compile `checked` (lib) due to 1 previous error";
-        assert!(cargo_failure_is_compile(compile_failure));
-    }
-}
-
 fn test_clean_workspaces(
     workspaces: &[Arc<Workspace>],
     timeout: Duration,
@@ -4655,5 +4291,369 @@ fn create_private_directory(path: &Path) -> std::io::Result<()> {
 fn run_error(message: impl Into<String>) -> RunError {
     RunError {
         message: message.into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::PathBuf;
+    use std::time::Duration;
+
+    use super::{
+        DisplayFilter, MutationResult, MutationRun, MutationState, adaptive_timeout,
+        cargo_build_jobs, cargo_failure_is_compile,
+    };
+
+    #[test]
+    fn artifact_prefixes_include_only_selected_manifests_and_the_fallback() {
+        struct Fixture(PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let fixture = Fixture(
+            fs::canonicalize(std::env::temp_dir())
+                .unwrap()
+                .join(format!(
+                    "mutarust-prefixes-{}-{}",
+                    std::process::id(),
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_nanos()
+                )),
+        );
+        fs::create_dir_all(fixture.0.join("first/src")).unwrap();
+        fs::create_dir_all(fixture.0.join("second/src")).unwrap();
+        fs::write(
+            fixture.0.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"first\", \"second\"]\nresolver = \"2\"\n",
+        )
+        .unwrap();
+        fs::write(
+            fixture.0.join("first/Cargo.toml"),
+            "[package]\nname = \"first-package\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\nname = \"custom_lib\"\n[[bin]]\nname = \"tool-bin\"\npath = \"src/main.rs\"\n",
+        )
+        .unwrap();
+        fs::write(fixture.0.join("first/src/lib.rs"), "").unwrap();
+        fs::write(fixture.0.join("first/src/main.rs"), "fn main() {}\n").unwrap();
+        fs::write(
+            fixture.0.join("second/Cargo.toml"),
+            "[package]\nname = \"second-package\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(fixture.0.join("second/src/lib.rs"), "").unwrap();
+        let metadata = cargo_metadata::MetadataCommand::new()
+            .manifest_path(fixture.0.join("Cargo.toml"))
+            .no_deps()
+            .exec()
+            .unwrap();
+        let manifest = fixture.0.join("first/Cargo.toml");
+        let package = super::CargoPackage {
+            manifest: manifest.clone(),
+            name: "fallback-package".to_owned(),
+        };
+        let prefixes =
+            super::target_artifact_prefixes(&metadata, &[manifest.clone(), manifest], &package);
+        assert_eq!(
+            prefixes,
+            [
+                "custom_lib",
+                "fallback-package",
+                "fallback_package",
+                "first-package",
+                "first_package",
+                "libcustom_lib",
+                "libfallback-package",
+                "libfallback_package",
+                "libfirst-package",
+                "libfirst_package",
+                "libtool-bin",
+                "libtool_bin",
+                "tool-bin",
+                "tool_bin",
+            ]
+        );
+        assert_eq!(
+            super::target_artifact_prefixes(&metadata, &[], &package),
+            [
+                "fallback-package",
+                "fallback_package",
+                "libfallback-package",
+                "libfallback_package"
+            ]
+        );
+    }
+
+    #[test]
+    fn cargo_build_jobs_divides_cpus_across_workers() {
+        let cpus = cargo_build_jobs(1);
+        assert!(cpus >= 1);
+        assert_eq!(cargo_build_jobs(cpus), 1);
+        assert_eq!(cargo_build_jobs(usize::MAX), 1);
+        if cpus >= 2 {
+            assert_eq!(cargo_build_jobs(2), cpus / 2);
+        }
+    }
+
+    #[test]
+    fn display_filter_honours_silent_quiet_and_every_status_letter() {
+        let silent = DisplayFilter {
+            silent: true,
+            quiet: true,
+            output_statuses: Some("kesnx".to_owned()),
+        };
+        for state in [
+            MutationState::Killed,
+            MutationState::Escaped,
+            MutationState::Skipped,
+            MutationState::NotCovered,
+            MutationState::Errored,
+        ] {
+            assert!(!silent.shows(state), "silent hides {state:?}");
+        }
+
+        let quiet = DisplayFilter {
+            quiet: true,
+            ..DisplayFilter::default()
+        };
+        assert!(quiet.shows(MutationState::Escaped));
+        assert!(!quiet.shows(MutationState::Killed));
+
+        let letters = DisplayFilter {
+            output_statuses: Some("ksnx".to_owned()),
+            quiet: true,
+            ..DisplayFilter::default()
+        };
+        assert!(letters.shows(MutationState::Killed));
+        assert!(letters.shows(MutationState::Skipped));
+        assert!(letters.shows(MutationState::NotCovered));
+        assert!(letters.shows(MutationState::Errored));
+        assert!(
+            !letters.shows(MutationState::Escaped),
+            "output_statuses overrides quiet and can hide escaped"
+        );
+    }
+
+    #[test]
+    fn mutation_score_uses_the_parity_states() {
+        let run = MutationRun {
+            results: [
+                MutationState::Killed,
+                MutationState::Escaped,
+                MutationState::Errored,
+                MutationState::NotCovered,
+                MutationState::Skipped,
+            ]
+            .into_iter()
+            .map(test_result)
+            .collect(),
+            has_coverage: true,
+        };
+
+        assert_eq!(run.mutation_score(), 3.0 / 5.0);
+        assert_eq!(run.covered_mutation_score(), 3.0 / 4.0);
+        let summaries = run.mutator_summaries();
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].killed, 2);
+        assert_eq!(summaries[0].escaped, 1);
+        assert_eq!(summaries[0].skipped, 1);
+        assert_eq!(summaries[0].total, 4);
+    }
+
+    #[test]
+    fn covered_score_is_zero_without_a_coverage_map() {
+        let run = MutationRun {
+            results: vec![test_result(MutationState::Killed)],
+            has_coverage: false,
+        };
+
+        assert_eq!(run.covered_mutation_score(), 0.0);
+    }
+
+    #[test]
+    fn adaptive_timeout_has_a_duration_limit() {
+        assert_eq!(
+            adaptive_timeout(Duration::ZERO, Some(f64::MAX), Duration::from_secs(1),),
+            Duration::from_secs(u64::MAX)
+        );
+    }
+
+    #[test]
+    fn wait_for_process_detects_exit_status() {
+        #[cfg(windows)]
+        let mut command = {
+            let mut cmd = std::process::Command::new("cmd");
+            cmd.args(["/C", "exit 0"]);
+            cmd
+        };
+        #[cfg(not(windows))]
+        let mut command = std::process::Command::new("true");
+        let mut child = super::ProcessChild::new(command.spawn().expect("command must spawn"));
+        let outcome = super::wait_for_process(&mut child, Duration::from_secs(5))
+            .expect("wait_for_process must succeed");
+        assert!(matches!(
+            outcome,
+            super::ProcessOutcome::Exited(status) if status.success()
+        ));
+    }
+
+    #[test]
+    fn is_crate_target_entry_distinguishes_crate_and_dependency_artifacts() {
+        let prefixes = vec![
+            "mutarust".to_string(),
+            "libmutarust".to_string(),
+            "install_smoke".to_string(),
+        ];
+        assert!(super::is_crate_target_entry(
+            "mutarust-c78832d192c04bb5",
+            &prefixes
+        ));
+        assert!(super::is_crate_target_entry(
+            "libmutarust-c78832d192c04bb5.rlib",
+            &prefixes
+        ));
+        assert!(super::is_crate_target_entry(
+            "mutarust-c78832d192c04bb5.d",
+            &prefixes
+        ));
+        assert!(super::is_crate_target_entry(
+            "install_smoke-328d3868fd379d88",
+            &prefixes
+        ));
+        assert!(!super::is_crate_target_entry("syn-2.0.119", &prefixes));
+        assert!(!super::is_crate_target_entry(
+            "libserde-1.0.229.rlib",
+            &prefixes
+        ));
+        assert!(!super::is_crate_target_entry("quote-1.0.47", &prefixes));
+    }
+
+    #[test]
+    fn clone_target_profile_symlinks_dependencies_and_copies_crate_artifacts() {
+        let template =
+            super::TemporaryWorkspace::create().expect("template workspace must be created");
+        let target_debug = template.path().join("target").join("debug");
+        let deps = target_debug.join("deps");
+        let fingerprint = target_debug.join(".fingerprint");
+        fs::create_dir_all(&deps).expect("deps dir must exist");
+        fs::create_dir_all(&fingerprint).expect("fingerprint dir must exist");
+
+        fs::write(deps.join("libsyn-123.rlib"), b"syn-data").expect("write syn");
+        fs::write(deps.join("libmutarust-456.rlib"), b"mutarust-data").expect("write mutarust");
+        fs::create_dir(fingerprint.join("syn-123")).expect("syn fingerprint dir");
+        fs::create_dir(fingerprint.join("mutarust-456")).expect("mutarust fingerprint dir");
+
+        let dest =
+            super::TemporaryWorkspace::create().expect("destination workspace must be created");
+        let dest_debug = dest.path().join("target").join("debug");
+        fs::create_dir_all(&dest_debug).expect("dest debug dir must exist");
+
+        let prefixes = vec!["mutarust".to_string(), "libmutarust".to_string()];
+        super::clone_target_profile(&target_debug, &dest_debug, &prefixes)
+            .expect("clone profile must succeed");
+
+        let syn_meta = fs::symlink_metadata(dest_debug.join("deps").join("libsyn-123.rlib"))
+            .expect("syn symlink metadata");
+        assert!(syn_meta.file_type().is_symlink());
+
+        let muta_meta = fs::symlink_metadata(dest_debug.join("deps").join("libmutarust-456.rlib"))
+            .expect("mutarust copy metadata");
+        assert!(muta_meta.file_type().is_file());
+
+        let syn_fp_meta = fs::symlink_metadata(dest_debug.join(".fingerprint").join("syn-123"))
+            .expect("syn fp metadata");
+        assert!(syn_fp_meta.file_type().is_symlink());
+
+        let muta_fp_meta =
+            fs::symlink_metadata(dest_debug.join(".fingerprint").join("mutarust-456"))
+                .expect("mutarust fp metadata");
+        assert!(muta_fp_meta.file_type().is_dir());
+        assert!(!muta_fp_meta.file_type().is_symlink());
+    }
+
+    #[test]
+    fn remove_non_target_entries_keeps_the_cargo_target_directory() {
+        let temporary =
+            super::TemporaryWorkspace::create().expect("temporary workspace must be created");
+        let target = temporary.path().join("target");
+        fs::create_dir_all(&target).expect("target directory must be created");
+        fs::write(target.join("cache"), b"build artifact")
+            .expect("target artifact must be written");
+        fs::write(temporary.path().join("created-by-test"), b"test output")
+            .expect("test output must be written");
+
+        super::remove_non_target_entries(temporary.path())
+            .expect("workspace entries must be removed");
+
+        assert_eq!(
+            fs::read(target.join("cache")).expect("target artifact must remain"),
+            b"build artifact"
+        );
+        assert!(!temporary.path().join("created-by-test").exists());
+    }
+
+    fn test_result(state: MutationState) -> MutationResult {
+        MutationResult {
+            source: PathBuf::from("src/lib.rs"),
+            source_root: PathBuf::new(),
+            stable_id: "a".repeat(32),
+            blacklist_checksum: "b".repeat(32),
+            line: 1,
+            mutator: "conditional/bool-literal".to_owned(),
+            diff: String::new(),
+            state,
+            error: None,
+        }
+    }
+
+    #[test]
+    fn classifies_a_crashed_test_run_as_a_run_time_failure() {
+        // Captured from a `cargo test` run whose test binary aborted with a
+        // stack overflow before libtest printed its summary.
+        let stack_overflow = "\
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.83s
+     Running unittests src/lib.rs (target/debug/deps/counter-322173e80bbcfea2)
+
+running 1 test
+test tests::counts ...
+thread 'tests::counts' has overflowed its stack
+fatal runtime error: stack overflow
+error: test failed, to rerun pass `--lib`
+
+Caused by:
+  process didn't exit successfully: \
+             `target/debug/deps/counter-322173e80bbcfea2` (signal: 6, SIGABRT: process abort signal)";
+        assert!(
+            !cargo_failure_is_compile(stack_overflow),
+            "a crashed test binary ran the mutant, so it is not a compile failure"
+        );
+
+        // Captured from a `cargo test` run whose test binary failed one
+        // assertion and printed the normal failure summary.
+        let assertion_failure = "\
+running 1 test
+test joins ... FAILED
+
+failures:
+    joins
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `--test detect`";
+        assert!(!cargo_failure_is_compile(assertion_failure));
+
+        // Captured from a `cargo test` run that could not build the mutant.
+        let compile_failure = "\
+error[E0308]: mismatched types
+ --> src/lib.rs:1:46
+  |
+1 | pub fn joined() -> String { \"a\".to_owned() + \"b\".to_owned() }
+  |                                              ^^^^^^^^^^^^^^ expected `&str`, found `String`
+  |
+error: could not compile `checked` (lib) due to 1 previous error";
+        assert!(cargo_failure_is_compile(compile_failure));
     }
 }

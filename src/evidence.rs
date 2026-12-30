@@ -122,8 +122,6 @@ pub(crate) fn mutation_evidence_internal(
     source_lines: SourceLines<'_>,
     location: Option<&Range<usize>>,
 ) -> Result<MutationEvidence, String> {
-    let source_starts = source_lines.starts;
-    let source_lines = source_lines.lines;
     let source = source
         .strip_prefix(source_root)
         .map(Path::to_path_buf)
@@ -140,14 +138,12 @@ pub(crate) fn mutation_evidence_internal(
         mutator,
         mutation,
         text,
-        SourceLines {
-            lines: source_lines,
-            starts: source_starts,
-        },
+        source_lines,
         location,
     ) {
         return Ok(evidence);
     }
+    let source_lines = source_lines.lines;
     let mutant = mutation.apply(text);
     let after_lines: Vec<&str> = match &mutant {
         Some(m) => m.split_inclusive('\n').collect(),
@@ -224,7 +220,8 @@ fn window_bounds(
     if lines.lines.is_empty() || lines.starts.len() != lines.lines.len() {
         return None;
     }
-    if !valid_mutation_range(text, range) {
+    text.get(range.clone())?;
+    if range.start == text.len() && text.ends_with('\n') {
         return None;
     }
     let line_of = |byte: usize| lines.starts.partition_point(|start| *start <= byte) - 1;
@@ -235,16 +232,6 @@ fn window_bounds(
         line_of(range.end - 1)
     };
     Some((first, last))
-}
-
-/// Checks that `range` is a valid replacement range in `text` that a
-/// window can cover.
-fn valid_mutation_range(text: &str, range: &Range<usize>) -> bool {
-    range.start <= range.end
-        && range.end <= text.len()
-        && text.is_char_boundary(range.start)
-        && text.is_char_boundary(range.end)
-        && !(range.start == text.len() && text.ends_with('\n'))
 }
 
 /// Builds the mutated text for lines `first` through `last`.
@@ -262,7 +249,7 @@ fn window_segment(
 ) -> (String, usize) {
     let head = &lines[first][..range.start - starts[first]];
     let tail = &lines[last][range.end - starts[last]..];
-    let mut segment = String::with_capacity(head.len() + replacement.len() + tail.len() + 64);
+    let mut segment = String::with_capacity(head.len() + replacement.len() + tail.len());
     segment.push_str(head);
     segment.push_str(replacement);
     segment.push_str(tail);
@@ -285,11 +272,7 @@ fn window_changes<'a>(
 ) -> Option<ChangedLines<'a>> {
     let prefix = shared_prefix(before_window, after_window);
     let suffix = shared_suffix(&before_window[prefix..], &after_window[prefix..]);
-    if prefix == before_window.len()
-        || prefix == after_window.len()
-        || suffix == before_window.len() - prefix
-        || suffix == after_window.len() - prefix
-    {
+    if prefix + suffix == before_window.len().min(after_window.len()) {
         return None;
     }
     Some(ChangedLines {
@@ -438,6 +421,117 @@ mod tests {
             },
             None,
         )
+    }
+
+    #[test]
+    fn window_bounds_use_byte_offsets_and_exclude_the_end() {
+        let text = "é\r\nb\nc";
+        let lines = ["é\r\n", "b\n", "c"];
+        let starts = line_starts(&lines);
+        assert_eq!(starts, [0, 4, 6]);
+        let index = SourceLines {
+            lines: &lines,
+            starts: &starts,
+        };
+        for (range, expected) in [
+            (0..1, None),
+            (1..2, None),
+            (0..4, Some((0, 0))),
+            (4..4, Some((1, 1))),
+            (4..6, Some((1, 1))),
+            (3..5, Some((0, 1))),
+            (6..7, Some((2, 2))),
+            (7..7, Some((2, 2))),
+            (7..8, None),
+        ] {
+            assert_eq!(super::window_bounds(text, index, &range), expected);
+        }
+        let short = SourceLines {
+            starts: &starts[..2],
+            ..index
+        };
+        assert_eq!(super::window_bounds(text, short, &(0..2)), None);
+        assert_eq!(
+            super::window_bounds(
+                "é\r\nb\n",
+                SourceLines {
+                    lines: &lines[..2],
+                    starts: &starts[..2],
+                },
+                &(6..6)
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn window_segment_includes_the_next_line_only_when_joined() {
+        let lines = ["a\n", "bc\n", "end"];
+        let starts = line_starts(&lines);
+        for (range, replacement, first, expected, last) in [
+            (1..2, "", 0, "abc\n", 1),
+            (4..5, "!", 1, "bc!end", 2),
+            (2..3, "x", 1, "xc\n", 1),
+            (5..6, "", 2, "nd", 2),
+        ] {
+            let segment = super::window_segment(&lines, &starts, &range, replacement, first, first);
+            assert_eq!(segment, (expected.to_owned(), last));
+        }
+    }
+
+    #[test]
+    fn window_changes_reject_ambiguous_insertions_and_deletions() {
+        let short = ["a\n", "b\n"];
+        let long = ["a\n", "x\n", "b\n"];
+        assert!(super::window_changes(&short, &long, 0).is_none());
+        assert!(super::window_changes(&long, &short, 0).is_none());
+        let other = ["a\n", "y\n", "b\n"];
+        let changes = super::window_changes(&long, &other, 3).expect("one changed line");
+        assert_eq!(changes.before, ["x\n"]);
+        assert_eq!(changes.after, ["y\n"]);
+        assert_eq!(changes.first_line, 4);
+    }
+
+    #[test]
+    fn evidence_matches_full_text_for_all_small_edit_ranges() {
+        let root = Path::new("src");
+        let path = Path::new("src/lib.rs");
+        for text in ["", "a\na\n", "é\r\nβ\nz", "x\n\ny\n"] {
+            let lines: Vec<_> = text.split_inclusive('\n').collect();
+            // Omit the index to force the full-text fallback for the reference result.
+            let full = SourceLines {
+                lines: &lines,
+                starts: &[],
+            };
+            for start in 0..=text.len() {
+                for end in start..=text.len() {
+                    if text.get(start..end).is_none() {
+                        continue;
+                    }
+                    for replacement in ["", "x", "\n", "a\nb", "é\r\n"] {
+                        let range = start..end;
+                        let edit = Mutation::new(range.clone(), replacement);
+                        let expected = mutation_evidence_internal(
+                            root,
+                            path,
+                            "edit",
+                            &edit,
+                            text,
+                            full,
+                            Some(&range),
+                        )
+                        .unwrap();
+                        let actual =
+                            super::mutation_evidence(root, path, "edit", &edit, text, true);
+                        assert_eq!(
+                            actual.unwrap(),
+                            expected,
+                            "{text:?} {range:?} {replacement:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]
