@@ -2,15 +2,24 @@
 
 This file records important user changes.
 
-## Unreleased
+## 0.2.2 — 2027-01-02
+
+A compatible release. The public library interface does not change existing functions and exports typed mutation evidence and blacklist loading.
 
 ### Added
 
 - Public typed stable mutant IDs, blacklist checksums, mutation evidence, and blacklist loading.
+- Mutant schemata compilation for eligible Cargo runs. Mutarust compiles eligible mutants into one test build, prunes uncompilable mutants from compiler error spans to warm fallback verification, and runs compiled test binaries directly.
 
 ### Fixed
 
-- Planning is faster on large source files. Evidence generation now reads only the source lines that touch a mutant. It copied and split the full source text for each mutant before this change. Mutant results do not change. See `docs/performance/poll-and-evidence-window.md` for measurements.
+- Parallel Cargo workers receive private `.cargo-lock` files instead of sharing one build lock ([#216](https://github.com/quality-gates/mutarust/issues/216)).
+- Scratch workspace reset uses a root-verified snapshot instead of deleting and recopying the workspace after every mutant.
+- Process wait uses event-driven `pidfd_open` on Linux and `kqueue` on macOS instead of polling. Progress reporting stops immediately on a condition variable.
+- Source discovery uses one `--no-deps` `cargo metadata` command with local workspace feature resolution and shares parsed ASTs with mutation planning.
+- Planning fuses 23 built-in AST mutators into one traversal, pre-checks specialized visitors, reads only lines that touch a mutant, and streams MD5 stable mutant IDs and blacklist checksums directly. See `docs/performance/poll-and-evidence-window.md` and PR #241 for measurements.
+- Relative directory prefixes in source filters normalize before matching ([#226](https://github.com/quality-gates/mutarust/pull/226)).
+- Updated locked `serde`, `serde_json`, `url`, and `form_urlencoded` patch versions to resolve RustSec advisories and yanked crate warnings.
 
 ## 0.2.1 — 2026-09-30
 
