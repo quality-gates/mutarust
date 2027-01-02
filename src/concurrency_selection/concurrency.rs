@@ -14,6 +14,9 @@ impl Mutator for ConcurrencyMutator {
     }
 
     fn mutations_from_parsed(&self, source: &str, file: &syn::File) -> Vec<Mutation> {
+        if !source.contains("spawn") {
+            return Vec::new();
+        }
         let mut visitor = ConcurrencyVisitor {
             source,
             async_context: false,

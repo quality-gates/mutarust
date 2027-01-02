@@ -3,6 +3,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 use std::env;
 use std::error::Error;
+use std::ffi::OsString;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -10,22 +11,46 @@ use std::process::Command;
 use std::rc::Rc;
 use syn::{Expr, Item, ItemMacro, ItemMod, Lit, Meta};
 
+struct CachedSource {
+    text: Rc<String>,
+    parsed: Option<Rc<syn::File>>,
+}
+
+type RustcCfgKey = (OsString, Option<PathBuf>);
+type RustcCfgCache = HashMap<RustcCfgKey, Option<BTreeSet<String>>>;
+
 thread_local! {
-    static AST_CACHE: RefCell<HashMap<PathBuf, Option<Rc<syn::File>>>> = RefCell::new(HashMap::new());
+    static AST_CACHE: RefCell<HashMap<PathBuf, Option<CachedSource>>> = RefCell::new(HashMap::new());
+    static RUSTC_CFG_CACHE: RefCell<RustcCfgCache> = RefCell::new(HashMap::new());
+    static DISCOVERED_METADATA: RefCell<Vec<Metadata>> = const { RefCell::new(Vec::new()) };
 }
 
 fn parse_file_cached(path: &Path) -> Option<Rc<syn::File>> {
     AST_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
         if let Some(entry) = cache.get(path) {
-            return entry.clone();
+            return entry.as_ref().and_then(|source| source.parsed.clone());
         }
-        let parsed = fs::read_to_string(path)
-            .ok()
-            .and_then(|text| syn::parse_file(&text).ok())
-            .map(Rc::new);
-        cache.insert(path.to_path_buf(), parsed.clone());
+        let entry = fs::read_to_string(path).ok().map(|text| {
+            let parsed = syn::parse_file(&text).ok().map(Rc::new);
+            CachedSource {
+                text: Rc::new(text),
+                parsed,
+            }
+        });
+        let parsed = entry.as_ref().and_then(|source| source.parsed.clone());
+        cache.insert(path.to_path_buf(), entry);
         parsed
+    })
+}
+
+pub(crate) fn take_cached_source(path: &Path) -> Option<(Rc<String>, Option<Rc<syn::File>>)> {
+    AST_CACHE.with(|cache| {
+        cache
+            .borrow_mut()
+            .remove(path)
+            .flatten()
+            .map(|entry| (entry.text, entry.parsed))
     })
 }
 
@@ -49,6 +74,15 @@ impl Error for SourceError {}
 /// of a package in the current Cargo workspace. An empty target list selects
 /// the current directory. The returned paths are absolute and sorted.
 pub fn find_rust_sources(targets: &[String]) -> Result<Vec<PathBuf>, SourceError> {
+    find_rust_sources_with_metadata(targets).map(|(sources, _)| sources)
+}
+
+pub(crate) fn find_rust_sources_with_metadata(
+    targets: &[String],
+) -> Result<(Vec<PathBuf>, Vec<Metadata>), SourceError> {
+    AST_CACHE.with(|cache| cache.borrow_mut().clear());
+    RUSTC_CFG_CACHE.with(|cache| cache.borrow_mut().clear());
+    DISCOVERED_METADATA.with(|cache| cache.borrow_mut().clear());
     let requested = default_targets(targets);
     let mut files = BTreeSet::new();
 
@@ -56,7 +90,8 @@ pub fn find_rust_sources(targets: &[String]) -> Result<Vec<PathBuf>, SourceError
         collect_target(target, &mut files)?;
     }
 
-    Ok(files.into_iter().collect())
+    let metadata = DISCOVERED_METADATA.with(|cache| std::mem::take(&mut *cache.borrow_mut()));
+    Ok((files.into_iter().collect(), metadata))
 }
 
 /// Resolves the target values to absolute seed directories.
@@ -238,55 +273,45 @@ fn cargo_metadata(
     directory: &Path,
     manifest_path: Option<&Path>,
 ) -> Result<Metadata, cargo_metadata::Error> {
-    let lockless = is_lockless_package(directory, manifest_path);
+    let metadata = run_cargo_metadata_no_deps(directory, manifest_path)?;
+    record_discovered_metadata(&metadata);
+    Ok(metadata)
+}
+
+fn run_cargo_metadata_no_deps(
+    directory: &Path,
+    manifest_path: Option<&Path>,
+) -> Result<Metadata, cargo_metadata::Error> {
     let mut command = MetadataCommand::new();
-    command.current_dir(directory);
+    command.current_dir(directory).no_deps();
     if let Some(manifest_path) = manifest_path {
         command.manifest_path(manifest_path);
     }
 
-    let metadata = command.exec().or_else(|error| {
+    command.exec().or_else(|error| {
         let host_target = cargo_host_target().ok_or(error)?;
         let mut fallback = MetadataCommand::new();
         fallback
             .current_dir(directory)
+            .no_deps()
             .env("CARGO_BUILD_TARGET", host_target);
         if let Some(manifest_path) = manifest_path {
             fallback.manifest_path(manifest_path);
         }
         fallback.exec()
-    });
+    })
+}
 
-    if lockless {
-        if let Ok(metadata) = &metadata {
-            remove_written_lock_file(metadata);
+fn record_discovered_metadata(metadata: &Metadata) {
+    DISCOVERED_METADATA.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if !cache
+            .iter()
+            .any(|existing| existing.workspace_root == metadata.workspace_root)
+        {
+            cache.push(metadata.clone());
         }
-    }
-
-    metadata
-}
-
-/// Tells if a target package tree has no `Cargo.lock` file.
-///
-/// The workspace root is the package directory or a parent of it. A tree with
-/// no lock file at or above the package therefore has no lock file in the
-/// workspace root.
-fn is_lockless_package(directory: &Path, manifest_path: Option<&Path>) -> bool {
-    let package_directory = manifest_path.and_then(Path::parent).unwrap_or(directory);
-    !package_directory
-        .ancestors()
-        .any(|ancestor| ancestor.join("Cargo.lock").is_file())
-}
-
-/// Removes the lock file that a `cargo metadata` command wrote.
-///
-/// Cargo resolves dependencies for a full `cargo metadata` command and writes
-/// `Cargo.lock` in the workspace root. Mutarust must not change the user
-/// source tree, so a package that had no lock file must have no lock file
-/// after discovery.
-fn remove_written_lock_file(metadata: &Metadata) {
-    let lock_file = metadata.workspace_root.as_std_path().join("Cargo.lock");
-    let _ = fs::remove_file(lock_file);
+    });
 }
 
 fn cargo_host_target() -> Option<String> {
@@ -1066,7 +1091,13 @@ fn list_or_path_name(configuration: &Meta) -> String {
 }
 
 fn target_flag_is_active(name: &str, configurations: &BTreeSet<String>) -> bool {
-    configurations.contains(name) || !is_known_configuration_flag(name)
+    if !is_known_configuration_flag(name) {
+        return true;
+    }
+    if configurations.is_empty() {
+        return host_rustc_configurations().contains(name);
+    }
+    configurations.contains(name)
 }
 
 fn target_configuration_is_active(
@@ -1079,9 +1110,19 @@ fn target_configuration_is_active(
     let Some(configuration_name) = value.path.get_ident() else {
         return false;
     };
+    if !is_known_configuration_value(configuration_name) {
+        return true;
+    }
+    let key = format!("{configuration_name}=\"{configuration_value}\"");
+    if configurations.is_empty() {
+        return host_rustc_configurations().contains(&key);
+    }
+    configurations.contains(&key)
+}
 
-    configurations.contains(&format!("{configuration_name}=\"{configuration_value}\""))
-        || !is_known_configuration_value(configuration_name)
+fn host_rustc_configurations() -> BTreeSet<String> {
+    let compiler = env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    rustc_configurations_for(&compiler, None).unwrap_or_else(default_rustc_configurations)
 }
 
 fn is_known_configuration_flag(name: &str) -> bool {
@@ -1103,9 +1144,7 @@ fn direct_rustc_configurations(directory: &Path) -> Result<Vec<BTreeSet<String>>
 
     if let Some(targets) = targets {
         if targets.is_empty() {
-            return Ok(rustc_configurations_for(&compiler, None)
-                .map(|configurations| vec![configurations])
-                .unwrap_or_else(|| vec![default_rustc_configurations()]));
+            return Ok(vec![BTreeSet::new()]);
         }
 
         return targets
@@ -1132,22 +1171,27 @@ fn direct_rustc_configurations(directory: &Path) -> Result<Vec<BTreeSet<String>>
             .collect();
     }
 
-    Ok(rustc_configurations_for(&compiler, None)
-        .map(|configurations| vec![configurations])
-        .unwrap_or_else(|| vec![default_rustc_configurations()]))
+    Ok(vec![BTreeSet::new()])
 }
 
 fn rustc_configurations_for(
     compiler: &std::ffi::OsStr,
     target: Option<&Path>,
 ) -> Option<BTreeSet<String>> {
-    let mut command = Command::new(compiler);
-    command.args(["--print", "cfg"]);
-    if let Some(target) = target {
-        command.arg("--target").arg(target);
-    }
-
-    command_configurations(&mut command)
+    let key = (compiler.to_os_string(), target.map(Path::to_path_buf));
+    RUSTC_CFG_CACHE.with(|cache| {
+        if let Some(cached) = cache.borrow().get(&key) {
+            return cached.clone();
+        }
+        let mut command = Command::new(compiler);
+        command.args(["--print", "cfg"]);
+        if let Some(target) = target {
+            command.arg("--target").arg(target);
+        }
+        let result = command_configurations(&mut command);
+        cache.borrow_mut().insert(key, result.clone());
+        result
+    })
 }
 
 fn custom_target_configurations(target: &Path) -> Option<BTreeSet<String>> {
@@ -2318,12 +2362,215 @@ fn inactive_package_sources(
 }
 
 fn active_package_features(metadata: &Metadata, package: &Package) -> BTreeSet<String> {
-    metadata
-        .resolve
-        .as_ref()
-        .and_then(|resolve| resolve.nodes.iter().find(|node| node.id == package.id))
-        .map(|node| node.features.iter().map(ToString::to_string).collect())
+    if let Some(resolve) = metadata.resolve.as_ref() {
+        return resolve
+            .nodes
+            .iter()
+            .find(|node| node.id == package.id)
+            .map(|node| node.features.iter().map(ToString::to_string).collect())
+            .unwrap_or_default();
+    }
+    let Some(dir) = package_directory(package) else {
+        return BTreeSet::new();
+    };
+    resolve_workspace_features(metadata)
+        .remove(&dir)
         .unwrap_or_default()
+}
+
+struct WorkspaceFeatureState<'a> {
+    members: HashMap<PathBuf, &'a Package>,
+    active_features: HashMap<PathBuf, BTreeSet<String>>,
+    active_deps: HashMap<PathBuf, BTreeSet<String>>,
+}
+
+fn resolve_workspace_features(metadata: &Metadata) -> HashMap<PathBuf, BTreeSet<String>> {
+    let mut state = WorkspaceFeatureState::seed(metadata);
+    while state.step() {}
+    state.active_features
+}
+
+impl<'a> WorkspaceFeatureState<'a> {
+    fn seed(metadata: &'a Metadata) -> Self {
+        let mut members = HashMap::new();
+        let mut active_features = HashMap::new();
+        let mut active_deps = HashMap::new();
+        for package in &metadata.packages {
+            if !metadata.workspace_members.contains(&package.id) {
+                continue;
+            }
+            let Some(dir) = package_directory(package) else {
+                continue;
+            };
+            let mut features = BTreeSet::new();
+            if package.features.contains_key("default") {
+                features.insert("default".to_owned());
+            }
+            let deps = package
+                .dependencies
+                .iter()
+                .filter(|dep| !dep.optional)
+                .map(|dep| {
+                    dep.rename
+                        .as_deref()
+                        .unwrap_or(dep.name.as_str())
+                        .to_owned()
+                })
+                .collect();
+            members.insert(dir.clone(), package);
+            active_features.insert(dir.clone(), features);
+            active_deps.insert(dir, deps);
+        }
+        Self {
+            members,
+            active_features,
+            active_deps,
+        }
+    }
+
+    fn step(&mut self) -> bool {
+        let mut changed = false;
+        let dirs: Vec<PathBuf> = self.members.keys().cloned().collect();
+        for dir in &dirs {
+            let package = self.members[dir];
+            changed |= self.propagate_dependencies(dir, package);
+            changed |= self.propagate_features(dir, package);
+        }
+        changed
+    }
+
+    fn propagate_dependencies(&mut self, dir: &Path, package: &'a Package) -> bool {
+        let mut changed = false;
+        let active_aliases = self.active_deps.get(dir).cloned().unwrap_or_default();
+        for dep in &package.dependencies {
+            let alias = dep.rename.as_deref().unwrap_or(dep.name.as_str());
+            if dep.optional && !active_aliases.contains(alias) {
+                continue;
+            }
+            let Some((target_dir, target)) = self.workspace_dep_target(dep) else {
+                continue;
+            };
+            if dep.uses_default_features && target.features.contains_key("default") {
+                changed |= self.enable_feature(&target_dir, "default");
+            }
+            for feature in &dep.features {
+                changed |= self.enable_feature(&target_dir, feature);
+            }
+        }
+        changed
+    }
+
+    fn propagate_features(&mut self, dir: &Path, package: &'a Package) -> bool {
+        let mut changed = false;
+        let current = self.active_features.get(dir).cloned().unwrap_or_default();
+        for feature in current {
+            let Some(entries) = package.features.get(&feature) else {
+                continue;
+            };
+            for entry in entries {
+                changed |= self.apply_feature_entry(dir, package, entry);
+            }
+        }
+        changed
+    }
+
+    fn apply_feature_entry(&mut self, dir: &Path, package: &'a Package, entry: &str) -> bool {
+        if let Some(alias) = entry.strip_prefix("dep:") {
+            return self.enable_dep(dir, alias);
+        }
+        if let Some((raw_alias, sub_feature)) = entry.split_once('/') {
+            return self.apply_dep_feature(dir, package, raw_alias, sub_feature);
+        }
+        let mut changed = false;
+        if package.features.contains_key(entry) {
+            changed |= self.enable_feature(dir, entry);
+        }
+        if package_has_optional_dep(package, entry) {
+            changed |= self.enable_dep(dir, entry);
+            changed |= self.enable_feature(dir, entry);
+        }
+        changed
+    }
+
+    fn apply_dep_feature(
+        &mut self,
+        dir: &Path,
+        package: &'a Package,
+        raw_alias: &str,
+        sub_feature: &str,
+    ) -> bool {
+        let (alias, weak) = match raw_alias.strip_suffix('?') {
+            Some(stripped) => (stripped, true),
+            None => (raw_alias, false),
+        };
+        let mut changed = false;
+        if !weak {
+            changed |= self.enable_dep(dir, alias);
+            if package.features.contains_key(alias) || package_has_optional_dep(package, alias) {
+                changed |= self.enable_feature(dir, alias);
+            }
+        }
+        let dep_is_active = self
+            .active_deps
+            .get(dir)
+            .is_some_and(|deps| deps.contains(alias));
+        if dep_is_active {
+            changed |= self.enable_member_dep_feature(package, alias, sub_feature);
+        }
+        changed
+    }
+
+    fn enable_member_dep_feature(
+        &mut self,
+        package: &'a Package,
+        alias: &str,
+        sub_feature: &str,
+    ) -> bool {
+        let mut changed = false;
+        for dep in &package.dependencies {
+            let dep_alias = dep.rename.as_deref().unwrap_or(dep.name.as_str());
+            if dep_alias == alias {
+                if let Some((target_dir, _)) = self.workspace_dep_target(dep) {
+                    changed |= self.enable_feature(&target_dir, sub_feature);
+                }
+            }
+        }
+        changed
+    }
+
+    fn workspace_dep_target(
+        &self,
+        dep: &cargo_metadata::Dependency,
+    ) -> Option<(PathBuf, &'a Package)> {
+        if dep.source.is_some() {
+            return None;
+        }
+        let path = dep.path.as_ref()?;
+        let canonical = canonical_path(path.as_std_path()).ok()?;
+        let target = *self.members.get(&canonical)?;
+        (target.name.as_str() == dep.name.as_str()).then_some((canonical, target))
+    }
+
+    fn enable_feature(&mut self, member: &Path, feature: &str) -> bool {
+        self.active_features
+            .entry(member.to_path_buf())
+            .or_default()
+            .insert(feature.to_owned())
+    }
+
+    fn enable_dep(&mut self, member: &Path, alias: &str) -> bool {
+        self.active_deps
+            .entry(member.to_path_buf())
+            .or_default()
+            .insert(alias.to_owned())
+    }
+}
+
+fn package_has_optional_dep(package: &Package, alias: &str) -> bool {
+    package
+        .dependencies
+        .iter()
+        .any(|dep| dep.optional && dep.rename.as_deref().unwrap_or(dep.name.as_str()) == alias)
 }
 
 fn is_active_target(target: &cargo_metadata::Target, active_features: &BTreeSet<String>) -> bool {

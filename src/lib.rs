@@ -29,13 +29,16 @@ mod evidence;
 mod execution;
 mod expression;
 mod filter;
+mod fused_mutators;
 mod git;
 mod mutator;
 mod progress;
 mod report;
 mod return_value;
+mod schemata;
 mod suppression;
 mod value;
+mod workspace_snapshot;
 
 pub use baseline::Baseline;
 pub use blacklist::{Blacklist, MutationChecksum};

@@ -47,6 +47,149 @@ pub(crate) fn valid_hex(value: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
+pub(crate) fn encode_md5_hex(digest: md5::Digest) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut buffer = [0u8; 32];
+    for (index, &byte) in digest.0.iter().enumerate() {
+        buffer[index * 2] = HEX[(byte >> 4) as usize];
+        buffer[index * 2 + 1] = HEX[(byte & 0x0f) as usize];
+    }
+    String::from_utf8(buffer.to_vec()).expect("hex digits must be valid ASCII")
+}
+
+pub(crate) fn portable_path_str(path: &Path) -> String {
+    portable_path(path)
+}
+
+pub(crate) struct EvidencePlanInput<'a> {
+    pub(crate) source_rel: &'a Path,
+    pub(crate) source_name: &'a str,
+    pub(crate) mutator: &'a str,
+    pub(crate) mutation: &'a Mutation,
+    pub(crate) text: &'a str,
+    pub(crate) source_lines: SourceLines<'a>,
+}
+
+pub(crate) fn plan_candidate_evidence<F>(
+    input: &EvidencePlanInput<'_>,
+    seen_base_ids: &mut std::collections::HashSet<[u8; 16]>,
+    mut keep_candidate: F,
+) -> Option<MutationEvidence>
+where
+    F: FnMut(usize, &MutationChecksum) -> bool,
+{
+    let (range, replacement) = input.mutation.identity();
+    if let Some((first, last)) = window_bounds(input.text, input.source_lines, &range) {
+        let (segment, window_end) = window_segment(
+            input.source_lines.lines,
+            input.source_lines.starts,
+            &range,
+            replacement,
+            first,
+            last,
+        );
+        let before_window = &input.source_lines.lines[first..=window_end];
+        if let Some(evidence) = plan_from_window(
+            input,
+            before_window,
+            &segment,
+            first,
+            &range,
+            seen_base_ids,
+            &mut keep_candidate,
+        ) {
+            return evidence;
+        }
+    }
+    plan_from_full_text(input, &range, seen_base_ids, &mut keep_candidate)
+}
+
+fn plan_from_window<F>(
+    input: &EvidencePlanInput<'_>,
+    before_window: &[&str],
+    segment: &str,
+    first: usize,
+    range: &Range<usize>,
+    seen_base_ids: &mut std::collections::HashSet<[u8; 16]>,
+    keep_candidate: &mut F,
+) -> Option<Option<MutationEvidence>>
+where
+    F: FnMut(usize, &MutationChecksum) -> bool,
+{
+    let after_window: Vec<&str> = segment.split_inclusive('\n').collect();
+    let changes = window_changes(before_window, &after_window, first)?;
+    Some(finish_planned_evidence(
+        input,
+        &changes,
+        range,
+        seen_base_ids,
+        keep_candidate,
+    ))
+}
+
+fn plan_from_full_text<F>(
+    input: &EvidencePlanInput<'_>,
+    range: &Range<usize>,
+    seen_base_ids: &mut std::collections::HashSet<[u8; 16]>,
+    keep_candidate: &mut F,
+) -> Option<MutationEvidence>
+where
+    F: FnMut(usize, &MutationChecksum) -> bool,
+{
+    let source_lines = input.source_lines.lines;
+    let mutant = input.mutation.apply(input.text);
+    let after_lines: Vec<&str> = match &mutant {
+        Some(m) => m.split_inclusive('\n').collect(),
+        None => Vec::new(),
+    };
+    let changes = if mutant.is_some() {
+        let prefix = shared_prefix(source_lines, &after_lines);
+        let suffix = shared_suffix(&source_lines[prefix..], &after_lines[prefix..]);
+        ChangedLines {
+            before: &source_lines[prefix..source_lines.len() - suffix],
+            after: &after_lines[prefix..after_lines.len() - suffix],
+            first_line: mutation_line(input.text, input.mutation),
+        }
+    } else {
+        ChangedLines {
+            before: &[],
+            after: &[],
+            first_line: 1,
+        }
+    };
+    finish_planned_evidence(input, &changes, range, seen_base_ids, keep_candidate)
+}
+
+fn finish_planned_evidence<F>(
+    input: &EvidencePlanInput<'_>,
+    changes: &ChangedLines<'_>,
+    range: &Range<usize>,
+    seen_base_ids: &mut std::collections::HashSet<[u8; 16]>,
+    keep_candidate: &mut F,
+) -> Option<MutationEvidence>
+where
+    F: FnMut(usize, &MutationChecksum) -> bool,
+{
+    let base_digest = stable_mutant_id_digest(input.source_name, input.mutator, changes, None);
+    let repeated = !seen_base_ids.insert(base_digest.0);
+    let location = repeated.then_some(range);
+    let checksum = blacklist_checksum(changes, location);
+    if !keep_candidate(changes.first_line, &checksum) {
+        return None;
+    }
+    let stable_digest = match location {
+        Some(loc) => stable_mutant_id_digest(input.source_name, input.mutator, changes, Some(loc)),
+        None => base_digest,
+    };
+    Some(MutationEvidence {
+        source: input.source_rel.to_path_buf(),
+        line: changes.first_line,
+        stable_id: StableMutantId(encode_md5_hex(stable_digest)),
+        blacklist_checksum: checksum,
+        diff: unified_diff(input.source_name, changes),
+    })
+}
+
 /// Build evidence for a mutation in `text`.
 ///
 /// `source` must have `root` as a lexical path prefix. The returned source is
@@ -199,13 +342,29 @@ fn windowed_evidence(
     let before_window = &lines.lines[first..=window_end];
     let after_window: Vec<&str> = segment.split_inclusive('\n').collect();
     let changes = window_changes(before_window, &after_window, first)?;
-    Some(MutationEvidence {
+    Some(build_evidence(
+        source,
+        source_name,
+        mutator,
+        &changes,
+        location,
+    ))
+}
+
+fn build_evidence(
+    source: &Path,
+    source_name: &str,
+    mutator: &str,
+    changes: &ChangedLines<'_>,
+    location: Option<&Range<usize>>,
+) -> MutationEvidence {
+    MutationEvidence {
         source: source.to_path_buf(),
         line: changes.first_line,
-        stable_id: stable_mutant_id(source_name, mutator, &changes, location),
-        blacklist_checksum: blacklist_checksum(&changes, location),
-        diff: unified_diff(source_name, &changes),
-    })
+        stable_id: stable_mutant_id(source_name, mutator, changes, location),
+        blacklist_checksum: blacklist_checksum(changes, location),
+        diff: unified_diff(source_name, changes),
+    }
 }
 
 /// Returns the first and last line indices that touch `range`.
@@ -318,53 +477,91 @@ fn stable_mutant_id(
     changes: &ChangedLines<'_>,
     location: Option<&Range<usize>>,
 ) -> StableMutantId {
-    let before = source_lines(changes.before);
-    let after = source_lines(changes.after);
-    let mut content = format!("{source}\0{mutator}\0{before}\0{after}");
-    append_location(&mut content, location);
-    StableMutantId(format!("{:x}", md5::compute(content)))
+    StableMutantId(encode_md5_hex(stable_mutant_id_digest(
+        source, mutator, changes, location,
+    )))
+}
+
+fn stable_mutant_id_digest(
+    source: &str,
+    mutator: &str,
+    changes: &ChangedLines<'_>,
+    location: Option<&Range<usize>>,
+) -> md5::Digest {
+    let mut context = md5::Context::new();
+    context.consume(source.as_bytes());
+    context.consume(b"\0");
+    context.consume(mutator.as_bytes());
+    context.consume(b"\0");
+    consume_source_lines(&mut context, changes.before);
+    context.consume(b"\0");
+    consume_source_lines(&mut context, changes.after);
+    consume_location(&mut context, location);
+    context.finalize()
 }
 
 fn blacklist_checksum(
     changes: &ChangedLines<'_>,
     location: Option<&Range<usize>>,
 ) -> MutationChecksum {
-    let mut content = String::new();
-    append_checksum_lines(&mut content, '-', changes.before);
-    append_checksum_lines(&mut content, '+', changes.after);
-    append_location(&mut content, location);
-    MutationChecksum::from_changed_lines(content)
+    let mut context = md5::Context::new();
+    consume_checksum_lines(&mut context, b"-", changes.before);
+    consume_checksum_lines(&mut context, b"+", changes.after);
+    consume_location(&mut context, location);
+    MutationChecksum::from_digest(context.finalize())
 }
 
-fn append_location(content: &mut String, location: Option<&Range<usize>>) {
-    if let Some(location) = location {
-        content.push('\0');
-        content.push_str(&location.start.to_string());
-        content.push(':');
-        content.push_str(&location.end.to_string());
-    }
-}
-
-fn append_checksum_lines(content: &mut String, marker: char, lines: &[&str]) {
+fn consume_source_lines(context: &mut md5::Context, lines: &[&str]) {
     for line in lines {
-        content.push(marker);
-        content.push_str(line.trim_end_matches('\n'));
-        content.push('\n');
+        context.consume(line.trim_end_matches('\n').as_bytes());
+        context.consume(b"\n");
     }
 }
 
-fn source_lines(lines: &[&str]) -> String {
-    let mut content = String::new();
+fn consume_checksum_lines(context: &mut md5::Context, marker: &[u8], lines: &[&str]) {
     for line in lines {
-        content.push_str(line.trim_end_matches('\n'));
-        content.push('\n');
+        context.consume(marker);
+        context.consume(line.trim_end_matches('\n').as_bytes());
+        context.consume(b"\n");
     }
-    content
+}
+
+fn consume_location(context: &mut md5::Context, location: Option<&Range<usize>>) {
+    let Some(location) = location else {
+        return;
+    };
+    let mut start_buf = [0u8; 20];
+    let mut end_buf = [0u8; 20];
+    context.consume(b"\0");
+    context.consume(format_usize(location.start, &mut start_buf));
+    context.consume(b":");
+    context.consume(format_usize(location.end, &mut end_buf));
+}
+
+fn format_usize(mut value: usize, buffer: &mut [u8; 20]) -> &[u8] {
+    let mut cursor = buffer.len();
+    loop {
+        cursor -= 1;
+        buffer[cursor] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            return &buffer[cursor..];
+        }
+    }
 }
 
 fn unified_diff(source: &str, changes: &ChangedLines<'_>) -> String {
-    let mut diff = format!(
-        "--- {source}\n+++ {source}\n@@ -{},{} +{},{} @@\n",
+    use std::fmt::Write;
+
+    let mut diff = String::new();
+    diff.push_str("--- ");
+    diff.push_str(source);
+    diff.push_str("\n+++ ");
+    diff.push_str(source);
+    diff.push_str("\n@@ -");
+    let _ = writeln!(
+        diff,
+        "{},{} +{},{} @@",
         changes.first_line,
         changes.before.len(),
         changes.first_line,
@@ -396,7 +593,7 @@ mod tests {
     use crate::Mutation;
 
     use super::{
-        MutationEvidence, SourceLines, StableMutantId, append_location, line_starts,
+        MutationEvidence, SourceLines, StableMutantId, consume_location, line_starts,
         mutation_evidence_internal, mutation_line,
     };
 
@@ -655,9 +852,108 @@ mod tests {
         let invalid = Mutation::new(source.len() + 1..source.len() + 1, "");
         assert_eq!(mutation_line(source, &invalid), 1);
 
-        let mut content = String::from("diff");
-        append_location(&mut content, Some(&(4..12)));
-        assert_eq!(content, "diff\u{0}4:12");
+        let mut context = md5::Context::new();
+        context.consume(b"diff");
+        consume_location(&mut context, Some(&(0..1)));
+        assert_eq!(context.finalize(), md5::compute(b"diff\x000:1"));
+
+        let mut context = md5::Context::new();
+        context.consume(b"diff");
+        consume_location(&mut context, Some(&(4..12)));
+        assert_eq!(context.finalize(), md5::compute(b"diff\x004:12"));
+    }
+
+    #[test]
+    fn plan_candidate_evidence_rehashes_colliding_base_ids_and_supports_filtering_and_fallback() {
+        use super::{EvidencePlanInput, plan_candidate_evidence};
+        use std::collections::HashSet;
+
+        let source = "fn checked() {\n    step();\n    step();\n}\n";
+        let first_start = source.find("step();").expect("first statement");
+        let second_start = source[first_start + 1..]
+            .find("step();")
+            .map(|offset| first_start + 1 + offset)
+            .expect("second statement");
+        let lines: Vec<&str> = source.split_inclusive('\n').collect();
+        let starts = line_starts(&lines);
+        let source_lines = SourceLines {
+            lines: &lines,
+            starts: &starts,
+        };
+        let mut seen = HashSet::new();
+
+        let first = plan_candidate_evidence(
+            &EvidencePlanInput {
+                source_rel: Path::new("src/lib.rs"),
+                source_name: "src/lib.rs",
+                mutator: "statement/remove",
+                mutation: &Mutation::new(first_start..first_start + "step();".len(), ""),
+                text: source,
+                source_lines,
+            },
+            &mut seen,
+            |line, _| line == 2,
+        )
+        .expect("first plan must emit evidence");
+        let second = plan_candidate_evidence(
+            &EvidencePlanInput {
+                source_rel: Path::new("src/lib.rs"),
+                source_name: "src/lib.rs",
+                mutator: "statement/remove",
+                mutation: &Mutation::new(second_start..second_start + "step();".len(), ""),
+                text: source,
+                source_lines,
+            },
+            &mut seen,
+            |line, _| line == 3,
+        )
+        .expect("second plan must emit evidence");
+        let filtered_out = plan_candidate_evidence(
+            &EvidencePlanInput {
+                source_rel: Path::new("src/lib.rs"),
+                source_name: "src/lib.rs",
+                mutator: "statement/remove",
+                mutation: &Mutation::new(first_start..first_start + "step();".len(), ""),
+                text: source,
+                source_lines,
+            },
+            &mut seen,
+            |_, _| false,
+        );
+        let invalid_fallback = plan_candidate_evidence(
+            &EvidencePlanInput {
+                source_rel: Path::new("src/lib.rs"),
+                source_name: "src/lib.rs",
+                mutator: "statement/remove",
+                mutation: &Mutation::new(source.len() + 1..source.len() + 1, ""),
+                text: source,
+                source_lines,
+            },
+            &mut seen,
+            |line, _| line == 1,
+        )
+        .expect("invalid range must fall back to full text");
+        let newline_fallback = plan_candidate_evidence(
+            &EvidencePlanInput {
+                source_rel: Path::new("src/lib.rs"),
+                source_name: "src/lib.rs",
+                mutator: "statement/remove",
+                mutation: &Mutation::new(first_start..first_start + "step();\n".len(), ""),
+                text: source,
+                source_lines,
+            },
+            &mut seen,
+            |_, _| true,
+        )
+        .expect("newline deletion must produce evidence via full text fallback");
+
+        assert!(filtered_out.is_none());
+        assert_eq!(first.line, 2);
+        assert_eq!(second.line, 3);
+        assert_ne!(first.stable_id, second.stable_id);
+        assert_ne!(first.blacklist_checksum, second.blacklist_checksum);
+        assert_eq!(invalid_fallback.line, 1);
+        assert!(newline_fallback.diff.contains("-    step();"));
     }
 
     #[test]

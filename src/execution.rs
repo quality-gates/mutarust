@@ -1,10 +1,9 @@
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::env;
 use std::fmt;
 use std::fs;
 use std::io::{self, Write};
 use std::num::NonZeroUsize;
-use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -19,12 +18,23 @@ use std::sync::atomic::AtomicBool;
 
 use crate::blacklist::Blacklist;
 use crate::coverage::{CoverageMap, PerTestCoverageMap, TestIdentity, TestTarget, parse_lcov};
-use crate::discovery::target_seed_directories;
-use crate::evidence::{MutationEvidence, StableMutantId, mutation_evidence_internal};
+use crate::discovery::{
+    find_rust_sources_with_metadata, take_cached_source, target_seed_directories,
+};
+use crate::evidence::{
+    EvidencePlanInput, MutationEvidence, SourceLines, StableMutantId, plan_candidate_evidence,
+    portable_path_str,
+};
 use crate::filter::{SourceFilter, SourceFilters};
+use crate::fused_mutators::{FUSED_COUNT, collect_fused_mutations, fused_slot};
 use crate::git::ChangedLines;
 use crate::progress::{ProgressCounters, ProgressMonitor};
-use crate::{Mutation, Mutator, Registry, SourceError, find_rust_sources};
+use crate::schemata::{
+    ACTIVE_MUTANT_VARIABLE, CompiledTestExecutable, RewrittenSource, SourceEdit,
+    inspect_schemata_workspace, parse_cargo_json_messages, prune_from_errors, rewrite_source,
+};
+use crate::workspace_snapshot::{WorkspaceSnapshot, create_scratch_file, write_scratch_file};
+use crate::{Mutation, Registry, SourceError};
 
 static NEXT_TEMPORARY_WORKSPACE: AtomicU64 = AtomicU64::new(0);
 static MUTATION_RUN_LOCK: Mutex<()> = Mutex::new(());
@@ -244,6 +254,12 @@ impl fmt::Display for RunError {
 impl std::error::Error for RunError {}
 
 /// Test-command settings for one mutation run.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CargoTestProfile {
+    Default,
+    SchemataFast,
+}
+
 #[derive(Clone, Debug)]
 pub struct TestExecution {
     command: TestCommand,
@@ -253,6 +269,7 @@ pub struct TestExecution {
     cargo_flags: Vec<String>,
     /// Caps `cargo` parallel jobs for each mutation worker.
     build_jobs: Option<NonZeroUsize>,
+    cargo_profile: CargoTestProfile,
 }
 
 impl TestExecution {
@@ -265,6 +282,7 @@ impl TestExecution {
             debug: false,
             cargo_flags: Vec::new(),
             build_jobs: None,
+            cargo_profile: CargoTestProfile::Default,
         }
     }
 
@@ -282,6 +300,7 @@ impl TestExecution {
             debug,
             cargo_flags,
             build_jobs: None,
+            cargo_profile: CargoTestProfile::Default,
         }
     }
 
@@ -299,6 +318,7 @@ impl TestExecution {
             debug,
             cargo_flags: Vec::new(),
             build_jobs: None,
+            cargo_profile: CargoTestProfile::Default,
         })
     }
 
@@ -632,27 +652,33 @@ pub fn run_mutation_tests_with_controls(
     let early_budget = adaptive_timeout(timeout, controls.timeout_coefficient, timeout);
     let coverage = collect_coverage(&plan.workspaces, early_budget, execution, controls)?;
     apply_coverage_selection(&mut plan.candidates, &coverage);
-    let (timeout, warm) = if controls.no_exec || !execution.uses_cargo() {
-        (timeout, WarmBuilds::default())
-    } else {
-        let clean = test_clean_workspaces(&plan.workspaces, early_budget, execution)?;
-        (
-            adaptive_timeout(timeout, controls.timeout_coefficient, clean.duration),
-            clean.warm,
-        )
-    };
     let counters = Arc::new(ProgressCounters::new());
     let monitor = controls
         .progress
         .then(|| ProgressMonitor::start(Arc::clone(&counters)));
-    let results = test_candidates(
-        plan.candidates,
-        timeout,
-        execution,
-        controls,
-        &counters,
-        &warm,
-    )?;
+    let results =
+        match try_run_with_schemata(plan, timeout, early_budget, execution, controls, &counters)? {
+            SchemataRunOutcome::Done(results) => results,
+            SchemataRunOutcome::Fallback(plan) => {
+                let (timeout, warm) = if controls.no_exec || !execution.uses_cargo() {
+                    (timeout, WarmBuilds::default())
+                } else {
+                    let clean = test_clean_workspaces(&plan.workspaces, early_budget, execution)?;
+                    (
+                        adaptive_timeout(timeout, controls.timeout_coefficient, clean.duration),
+                        clean.warm,
+                    )
+                };
+                test_candidates(
+                    plan.candidates,
+                    timeout,
+                    execution,
+                    controls,
+                    &counters,
+                    &warm,
+                )?
+            }
+        };
     drop(monitor);
     Ok(MutationRun {
         results,
@@ -1268,6 +1294,1145 @@ fn results_in_plan_order(mut results: Vec<IndexedResult>) -> Vec<MutationResult>
     results.into_iter().map(|result| result.result).collect()
 }
 
+enum SchemataRunOutcome {
+    Done(Vec<MutationResult>),
+    Fallback(MutationPlan),
+}
+
+struct SchemataFlags {
+    build_flags: Vec<String>,
+    libtest_args: Vec<String>,
+    skips_doctests: bool,
+    uses_manifest_dir: bool,
+}
+
+struct CompiledSchemata {
+    temporary: TemporaryWorkspace,
+    workspace: Arc<Workspace>,
+    copied_workspace: PathBuf,
+    package_directory: PathBuf,
+    executables: Vec<CompiledTestExecutable>,
+    originals: BTreeMap<PathBuf, String>,
+    included_ids: BTreeSet<u32>,
+    snapshot: WorkspaceSnapshot,
+    uses_manifest_dir: bool,
+}
+
+struct SchemataCleanTiming {
+    test_only: Duration,
+    build_and_test: Duration,
+}
+
+fn try_run_with_schemata(
+    plan: MutationPlan,
+    timeout: Duration,
+    early_budget: Duration,
+    execution: &TestExecution,
+    controls: &ExecutionControls,
+    counters: &Arc<ProgressCounters>,
+) -> Result<SchemataRunOutcome, RunError> {
+    let Some(flags) = schemata_eligible_flags(&plan, execution, controls) else {
+        return Ok(SchemataRunOutcome::Fallback(plan));
+    };
+    let Some((mut compiled, timing)) =
+        build_and_verify_schemata(&plan.candidates, &flags, early_budget, execution)?
+    else {
+        return Ok(SchemataRunOutcome::Fallback(plan));
+    };
+    let mutant_timeout = adaptive_timeout(timeout, controls.timeout_coefficient, timing.test_only);
+    let fallback_timeout =
+        adaptive_timeout(timeout, controls.timeout_coefficient, timing.build_and_test);
+    let run_context = SchemataRunContext {
+        flags: &flags,
+        timeout: mutant_timeout,
+        fallback_timeout,
+        execution,
+        controls,
+        counters,
+    };
+    let results = finish_schemata_run(plan, &mut compiled, &run_context)?;
+    Ok(SchemataRunOutcome::Done(results))
+}
+
+fn schemata_eligible_flags(
+    plan: &MutationPlan,
+    execution: &TestExecution,
+    controls: &ExecutionControls,
+) -> Option<SchemataFlags> {
+    if !schemata_controls_allow(execution, controls) || !has_enough_covered_candidates(plan) {
+        return None;
+    }
+    let mut flags = parse_schemata_flags(&execution.cargo_flags)?;
+    let first = &plan.candidates[0].workspace;
+    if !all_workspaces_in_scope(plan, first, execution.recursive) {
+        return None;
+    }
+    flags.uses_manifest_dir = schemata_workspace_uses_manifest_dir(first, flags.skips_doctests)?;
+    Some(flags)
+}
+
+fn schemata_controls_allow(execution: &TestExecution, controls: &ExecutionControls) -> bool {
+    execution.uses_cargo()
+        && !controls.no_exec
+        && !controls.keep_temporary
+        && !rustflags_denies_lints()
+}
+
+fn has_enough_covered_candidates(plan: &MutationPlan) -> bool {
+    plan.candidates
+        .iter()
+        .filter(|candidate| candidate.test_selection != CandidateTestSelection::NotCovered)
+        .count()
+        >= 2
+}
+
+fn schemata_workspace_uses_manifest_dir(
+    workspace: &Workspace,
+    skips_doctests: bool,
+) -> Option<bool> {
+    if has_configured_cargo_runner(&workspace.root) {
+        return None;
+    }
+    let scan = inspect_schemata_workspace(&workspace.root, &workspace.excluded_copy_roots);
+    if (!skips_doctests && scan.has_doctests) || scan.has_deny_lints || scan.has_env_clear {
+        return None;
+    }
+    Some(scan.uses_manifest_dir)
+}
+
+fn all_workspaces_in_scope(plan: &MutationPlan, first: &Workspace, recursive: bool) -> bool {
+    let matches_scope = |workspace: &Workspace| {
+        if recursive {
+            workspace.root == first.root
+        } else {
+            workspace.manifest == first.manifest
+        }
+    };
+    plan.workspaces.iter().all(|ws| matches_scope(ws))
+        && plan.candidates.iter().all(|c| matches_scope(&c.workspace))
+}
+
+fn rustflags_denies_lints() -> bool {
+    let raw = env::var("RUSTFLAGS").unwrap_or_default();
+    let encoded = env::var("CARGO_ENCODED_RUSTFLAGS").unwrap_or_default();
+    raw.split_whitespace()
+        .chain(encoded.split('\x1f'))
+        .any(|token| {
+            matches!(token, "-D" | "--deny" | "-F" | "--forbid")
+                || token.starts_with("-D")
+                || token.starts_with("-F")
+                || token.starts_with("--deny=")
+                || token.starts_with("--forbid=")
+        })
+}
+
+fn has_configured_cargo_runner(workspace_root: &Path) -> bool {
+    if env::vars_os().any(|(key, value)| {
+        let key = key.to_string_lossy();
+        key.starts_with("CARGO_TARGET_") && key.ends_with("_RUNNER") && !value.is_empty()
+    }) {
+        return true;
+    }
+    for ancestor in workspace_root.ancestors() {
+        if cargo_config_sets_runner(&ancestor.join(".cargo")) {
+            return true;
+        }
+    }
+    let cargo_home = env::var_os("CARGO_HOME").map(PathBuf::from).or_else(|| {
+        env::var_os("HOME")
+            .or_else(|| env::var_os("USERPROFILE"))
+            .map(|home| PathBuf::from(home).join(".cargo"))
+    });
+    cargo_home.is_some_and(|home| cargo_config_sets_runner(&home))
+}
+
+fn cargo_config_sets_runner(directory: &Path) -> bool {
+    for name in ["config.toml", "config"] {
+        let path = directory.join(name);
+        if let Ok(text) = fs::read_to_string(&path) {
+            if text.contains("runner") || text.contains("include") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn parse_schemata_flags(cargo_flags: &[String]) -> Option<SchemataFlags> {
+    let split = cargo_flags.iter().position(|flag| flag == "--");
+    let before = match split {
+        Some(index) => &cargo_flags[..index],
+        None => cargo_flags,
+    };
+    let mut build_flags = Vec::new();
+    let mut libtest_args = Vec::new();
+    let mut iter = before.iter();
+    while let Some(flag) = iter.next() {
+        if !flag.starts_with('-') {
+            libtest_args.push(flag.clone());
+            continue;
+        }
+        if is_schemata_value_flag(flag) {
+            let value = iter.next()?;
+            build_flags.push(flag.clone());
+            build_flags.push(value.clone());
+            continue;
+        }
+        if is_allowed_schemata_flag(flag) {
+            build_flags.push(flag.clone());
+            continue;
+        }
+        return None;
+    }
+    if let Some(split_index) = split {
+        libtest_args.extend(cargo_flags[split_index + 1..].iter().cloned());
+    }
+    let skips_doctests = build_flags.iter().any(|flag| flag_skips_doctests(flag));
+    Some(SchemataFlags {
+        build_flags,
+        libtest_args,
+        skips_doctests,
+        uses_manifest_dir: false,
+    })
+}
+
+fn is_schemata_value_flag(flag: &str) -> bool {
+    matches!(
+        flag,
+        "--bin"
+            | "--test"
+            | "--example"
+            | "--bench"
+            | "--package"
+            | "-p"
+            | "--features"
+            | "-F"
+            | "--profile"
+            | "--jobs"
+            | "-j"
+    )
+}
+
+fn is_allowed_schemata_flag(flag: &str) -> bool {
+    const EXACT: &[&str] = &[
+        "--lib",
+        "--bins",
+        "--tests",
+        "--examples",
+        "--benches",
+        "--all-targets",
+        "--workspace",
+        "--all-features",
+        "--no-default-features",
+        "--release",
+        "--offline",
+        "--frozen",
+        "--locked",
+        "--no-fail-fast",
+    ];
+    const PREFIXES: &[&str] = &[
+        "--bin=",
+        "--test=",
+        "--example=",
+        "--bench=",
+        "--package=",
+        "--features=",
+        "--profile=",
+        "--jobs=",
+    ];
+    EXACT.contains(&flag) || PREFIXES.iter().any(|prefix| flag.starts_with(prefix))
+}
+
+fn flag_skips_doctests(flag: &str) -> bool {
+    const EXACT: &[&str] = &[
+        "--lib",
+        "--bins",
+        "--bin",
+        "--tests",
+        "--test",
+        "--examples",
+        "--example",
+        "--benches",
+        "--bench",
+    ];
+    const PREFIXES: &[&str] = &["--bin=", "--test=", "--example=", "--bench="];
+    EXACT.contains(&flag) || PREFIXES.iter().any(|prefix| flag.starts_with(prefix))
+}
+
+fn apply_fast_test_profile(command: &mut Command) {
+    let cpus = thread::available_parallelism()
+        .map(NonZeroUsize::get)
+        .unwrap_or(1);
+    let cgu = if cpus <= 1 { 1 } else { cpus.min(4) };
+    command
+        .env("CARGO_PROFILE_TEST_CODEGEN_UNITS", cgu.to_string())
+        .env("CARGO_PROFILE_TEST_DEBUG", "0")
+        .env("CARGO_INCREMENTAL", "0");
+}
+
+fn build_and_verify_schemata(
+    candidates: &[MutationCandidate],
+    flags: &SchemataFlags,
+    early_budget: Duration,
+    execution: &TestExecution,
+) -> Result<Option<(CompiledSchemata, SchemataCleanTiming)>, RunError> {
+    let build_started = Instant::now();
+    let Some(mut compiled) =
+        compile_schemata_with_pruning(candidates, flags, early_budget, execution)?
+    else {
+        return Ok(None);
+    };
+    let test_started = Instant::now();
+    let target = SchemataExecTarget {
+        executables: &compiled.executables,
+        compiled_root: compiled.temporary.path(),
+        worker_root: compiled.temporary.path(),
+        fallback_package_dir: &compiled.package_directory,
+        libtest_args: &flags.libtest_args,
+    };
+    let proof = run_schemata_executables(
+        &target,
+        None,
+        &CandidateTestSelection::FullSuite,
+        early_budget,
+    )?;
+    let test_only = test_started.elapsed();
+    let build_and_test = build_started.elapsed();
+    let clean_dirtied = compiled.snapshot.restore(None).map_err(run_error)?;
+    if clean_dirtied {
+        compiled.uses_manifest_dir = true;
+    }
+    match proof {
+        SchemataExecOutcome::Escaped => Ok(Some((
+            compiled,
+            SchemataCleanTiming {
+                test_only,
+                build_and_test,
+            },
+        ))),
+        SchemataExecOutcome::Killed
+        | SchemataExecOutcome::TimedOut
+        | SchemataExecOutcome::Unsupported => Ok(None),
+    }
+}
+
+fn compile_schemata_with_pruning(
+    candidates: &[MutationCandidate],
+    flags: &SchemataFlags,
+    timeout: Duration,
+    execution: &TestExecution,
+) -> Result<Option<CompiledSchemata>, RunError> {
+    let workspace = candidates[0].workspace.clone();
+    let temporary = TemporaryWorkspace::create()?;
+    let copied_workspace = copy_workspace(&workspace, temporary.path())?;
+    let package_directory = copied_package_directory(&workspace, temporary.path())?;
+    let edits_by_source = collect_schemata_edits(candidates);
+    let originals = read_schemata_originals(&edits_by_source)?;
+    let mut excluded_ids = BTreeSet::new();
+    let mut rewritten_map = rewrite_all_schemata_files(
+        &workspace,
+        temporary.path(),
+        &edits_by_source,
+        &originals,
+        &mut excluded_ids,
+    )?;
+    for _ in 0..4 {
+        let included_ids = collect_included_ids(&rewritten_map);
+        if included_ids.is_empty() {
+            return Ok(None);
+        }
+        let outcome = run_schemata_cargo_build(
+            temporary.path(),
+            &copied_workspace,
+            &workspace,
+            flags,
+            timeout,
+            execution,
+        )?;
+        match outcome {
+            SchemataBuildOutcome::Compiled(executables) => {
+                if executables.is_empty() {
+                    return Ok(None);
+                }
+                let snapshot = capture_scratch_snapshot(temporary.path())?;
+                return Ok(Some(CompiledSchemata {
+                    temporary,
+                    workspace,
+                    copied_workspace,
+                    package_directory,
+                    executables,
+                    originals,
+                    included_ids,
+                    snapshot,
+                    uses_manifest_dir: flags.uses_manifest_dir,
+                }));
+            }
+            SchemataBuildOutcome::Failed(error_spans) => {
+                let pruned = prune_from_errors(&rewritten_map, &copied_workspace, &error_spans);
+                let added = apply_prune_exclusions(&pruned, &rewritten_map, &mut excluded_ids);
+                if !added {
+                    return Ok(None);
+                }
+                rewritten_map = rewrite_all_schemata_files(
+                    &workspace,
+                    temporary.path(),
+                    &edits_by_source,
+                    &originals,
+                    &mut excluded_ids,
+                )?;
+            }
+            SchemataBuildOutcome::TimedOut => return Ok(None),
+        }
+    }
+    Ok(None)
+}
+
+fn copied_package_directory(workspace: &Workspace, temporary: &Path) -> Result<PathBuf, RunError> {
+    let manifest = copied_path(workspace, temporary, &workspace.manifest)?;
+    manifest
+        .parent()
+        .map(Path::to_path_buf)
+        .ok_or_else(|| run_error("manifest has no parent directory"))
+}
+
+fn collect_schemata_edits(candidates: &[MutationCandidate]) -> BTreeMap<PathBuf, Vec<SourceEdit>> {
+    let mut grouped = BTreeMap::<PathBuf, Vec<SourceEdit>>::new();
+    for (index, candidate) in candidates.iter().enumerate() {
+        if candidate.test_selection == CandidateTestSelection::NotCovered {
+            continue;
+        }
+        let (range, replacement) = candidate.mutation.identity();
+        grouped
+            .entry(candidate.source.clone())
+            .or_default()
+            .push(SourceEdit {
+                id: index as u32,
+                range,
+                replacement: replacement.to_owned(),
+            });
+    }
+    grouped
+}
+
+fn read_schemata_originals(
+    edits_by_source: &BTreeMap<PathBuf, Vec<SourceEdit>>,
+) -> Result<BTreeMap<PathBuf, String>, RunError> {
+    let mut originals = BTreeMap::new();
+    for path in edits_by_source.keys() {
+        let text = fs::read_to_string(path)
+            .map_err(|error| run_error(format!("could not read {}: {error}", path.display())))?;
+        originals.insert(path.clone(), text);
+    }
+    Ok(originals)
+}
+
+fn rewrite_all_schemata_files(
+    workspace: &Workspace,
+    temporary: &Path,
+    edits_by_source: &BTreeMap<PathBuf, Vec<SourceEdit>>,
+    originals: &BTreeMap<PathBuf, String>,
+    excluded_ids: &mut BTreeSet<u32>,
+) -> Result<BTreeMap<PathBuf, RewrittenSource>, RunError> {
+    let mut rewritten_map = BTreeMap::new();
+    for (path, edits) in edits_by_source {
+        let original = &originals[path];
+        let active: Vec<SourceEdit> = edits
+            .iter()
+            .filter(|edit| !excluded_ids.contains(&edit.id))
+            .map(|edit| SourceEdit {
+                id: edit.id,
+                range: edit.range.clone(),
+                replacement: edit.replacement.clone(),
+            })
+            .collect();
+        let copied = copied_path(workspace, temporary, path)?;
+        if active.is_empty() {
+            write_scratch_file(temporary, &copied, original.as_bytes()).map_err(|error| {
+                run_error(format!("could not restore {}: {error}", copied.display()))
+            })?;
+            continue;
+        }
+        let rewritten = rewrite_source(original, &active);
+        excluded_ids.extend(rewritten.excluded.iter().copied());
+        let contents = if rewritten.included.is_empty() {
+            original.as_bytes()
+        } else {
+            rewritten.text.as_bytes()
+        };
+        write_scratch_file(temporary, &copied, contents)
+            .map_err(|error| run_error(format!("could not write {}: {error}", copied.display())))?;
+        if !rewritten.included.is_empty() {
+            rewritten_map.insert(copied, rewritten);
+        }
+    }
+    Ok(rewritten_map)
+}
+
+fn collect_included_ids(rewritten_map: &BTreeMap<PathBuf, RewrittenSource>) -> BTreeSet<u32> {
+    let mut ids = BTreeSet::new();
+    for rewritten in rewritten_map.values() {
+        ids.extend(rewritten.included.iter().copied());
+    }
+    ids
+}
+
+fn apply_prune_exclusions(
+    pruned: &crate::schemata::PruneResult,
+    rewritten_map: &BTreeMap<PathBuf, RewrittenSource>,
+    excluded_ids: &mut BTreeSet<u32>,
+) -> bool {
+    let before = excluded_ids.len();
+    excluded_ids.extend(pruned.pruned_ids.iter().copied());
+    for file in &pruned.unmapped_files {
+        if let Some(rewritten) = rewritten_map.get(file) {
+            excluded_ids.extend(rewritten.included.iter().copied());
+        }
+    }
+    excluded_ids.len() > before
+}
+
+enum SchemataBuildOutcome {
+    Compiled(Vec<CompiledTestExecutable>),
+    Failed(Vec<crate::schemata::CompilerErrorSpan>),
+    TimedOut,
+}
+
+fn run_schemata_cargo_build(
+    temporary: &Path,
+    copied_workspace: &Path,
+    workspace: &Workspace,
+    flags: &SchemataFlags,
+    timeout: Duration,
+    execution: &TestExecution,
+) -> Result<SchemataBuildOutcome, RunError> {
+    let manifest = copied_path(workspace, temporary, &workspace.manifest)?;
+    let messages_path = temporary.join("cargo-messages");
+    let stderr_path = temporary.join("cargo-stderr");
+    let messages_file = create_scratch_file(temporary, &messages_path).map_err(|error| {
+        run_error(format!(
+            "could not create Cargo message file {}: {error}",
+            messages_path.display()
+        ))
+    })?;
+    let stderr_file = create_scratch_file(temporary, &stderr_path).map_err(|error| {
+        run_error(format!(
+            "could not create Cargo diagnostic file {}: {error}",
+            stderr_path.display()
+        ))
+    })?;
+    let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let mut command = Command::new(cargo);
+    command
+        .args([
+            "test",
+            "--no-run",
+            "--message-format=json",
+            "--manifest-path",
+        ])
+        .arg(manifest)
+        .args(["--target-dir"])
+        .arg(temporary.join("target"))
+        .current_dir(copied_workspace)
+        .env_remove("CARGO_TARGET_DIR")
+        .stdout(Stdio::from(messages_file))
+        .stderr(Stdio::from(stderr_file));
+    apply_fast_test_profile(&mut command);
+    if let Some(cargo_home) = &workspace.cargo_home {
+        command.env("CARGO_HOME", copied_path(workspace, temporary, cargo_home)?);
+    }
+    if execution.recursive {
+        command.arg("--workspace");
+    }
+    command.args(&flags.build_flags);
+    stop_if_interrupted()?;
+    configure_process_group(&mut command);
+    let mut child = ProcessChild::new(
+        command
+            .spawn()
+            .map_err(|error| run_error(format!("could not run cargo test: {error}")))?,
+    );
+    match wait_for_process(&mut child, timeout)? {
+        ProcessOutcome::TimedOut => Ok(SchemataBuildOutcome::TimedOut),
+        ProcessOutcome::Exited(status) => {
+            let text = fs::read_to_string(&messages_path).unwrap_or_default();
+            let parsed = parse_cargo_json_messages(&text);
+            if status.success() {
+                Ok(SchemataBuildOutcome::Compiled(parsed.executables))
+            } else {
+                Ok(SchemataBuildOutcome::Failed(parsed.error_spans))
+            }
+        }
+    }
+}
+
+enum SchemataExecOutcome {
+    Escaped,
+    Killed,
+    TimedOut,
+    Unsupported,
+}
+
+struct SchemataExecTarget<'a> {
+    executables: &'a [CompiledTestExecutable],
+    compiled_root: &'a Path,
+    worker_root: &'a Path,
+    fallback_package_dir: &'a Path,
+    libtest_args: &'a [String],
+}
+
+fn run_schemata_executables(
+    target: &SchemataExecTarget<'_>,
+    mutant_id: Option<u32>,
+    selection: &CandidateTestSelection,
+    timeout: Duration,
+) -> Result<SchemataExecOutcome, RunError> {
+    let deadline = Instant::now().checked_add(timeout);
+    match selection {
+        CandidateTestSelection::NotCovered => Ok(SchemataExecOutcome::Escaped),
+        CandidateTestSelection::FullSuite => {
+            for executable in target.executables {
+                let Some(remaining) = remaining_until(deadline, timeout) else {
+                    return Ok(SchemataExecOutcome::TimedOut);
+                };
+                let work_dir = executable_working_dir(executable, target);
+                let outcome = run_single_test_binary(
+                    &executable.path,
+                    &work_dir,
+                    target.libtest_args,
+                    None,
+                    mutant_id,
+                    remaining,
+                )?;
+                if !matches!(outcome, SchemataExecOutcome::Escaped) {
+                    return Ok(outcome);
+                }
+            }
+            Ok(SchemataExecOutcome::Escaped)
+        }
+        CandidateTestSelection::Tests(tests) => {
+            for test in tests {
+                let Some(remaining) = remaining_until(deadline, timeout) else {
+                    return Ok(SchemataExecOutcome::TimedOut);
+                };
+                let Some(executable) = find_matching_executable(target.executables, test) else {
+                    return Ok(SchemataExecOutcome::Unsupported);
+                };
+                let work_dir = executable_working_dir(executable, target);
+                let outcome = run_single_test_binary(
+                    &executable.path,
+                    &work_dir,
+                    target.libtest_args,
+                    Some(&test.name),
+                    mutant_id,
+                    remaining,
+                )?;
+                if !matches!(outcome, SchemataExecOutcome::Escaped) {
+                    return Ok(outcome);
+                }
+            }
+            Ok(SchemataExecOutcome::Escaped)
+        }
+    }
+}
+
+fn remaining_until(deadline: Option<Instant>, fallback: Duration) -> Option<Duration> {
+    match deadline {
+        Some(limit) => limit.checked_duration_since(Instant::now()),
+        None => Some(fallback),
+    }
+}
+
+fn executable_working_dir(
+    executable: &CompiledTestExecutable,
+    target: &SchemataExecTarget<'_>,
+) -> PathBuf {
+    let Some(package_dir) = &executable.package_dir else {
+        return target.fallback_package_dir.to_path_buf();
+    };
+    if target.worker_root == target.compiled_root {
+        return package_dir.clone();
+    }
+    package_dir
+        .strip_prefix(target.compiled_root)
+        .map(|relative| target.worker_root.join(relative))
+        .unwrap_or_else(|_| target.fallback_package_dir.to_path_buf())
+}
+
+fn find_matching_executable<'a>(
+    executables: &'a [CompiledTestExecutable],
+    test: &TestIdentity,
+) -> Option<&'a CompiledTestExecutable> {
+    executables.iter().find(|exec| {
+        (exec.package_name.is_empty() || exec.package_name == test.package)
+            && executable_matches_target(exec, &test.target)
+    })
+}
+
+fn executable_matches_target(exec: &CompiledTestExecutable, target: &TestTarget) -> bool {
+    let (expected_name, expected_kind) = match target {
+        TestTarget::Library => {
+            return exec
+                .target_kinds
+                .iter()
+                .any(|kind| kind == "lib" || kind == "proc-macro");
+        }
+        TestTarget::Binary(name) => (name.as_str(), "bin"),
+        TestTarget::Integration(name) => (name.as_str(), "test"),
+        TestTarget::Example(name) => (name.as_str(), "example"),
+        TestTarget::Benchmark(name) => (name.as_str(), "bench"),
+    };
+    exec.target_name == expected_name && exec.target_kinds.iter().any(|kind| kind == expected_kind)
+}
+
+fn run_single_test_binary(
+    executable: &Path,
+    package_directory: &Path,
+    libtest_args: &[String],
+    exact_test: Option<&str>,
+    mutant_id: Option<u32>,
+    timeout: Duration,
+) -> Result<SchemataExecOutcome, RunError> {
+    let mut command = Command::new(executable);
+    command
+        .current_dir(package_directory)
+        .env("CARGO_MANIFEST_DIR", package_directory)
+        .args(libtest_args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if let Some(name) = exact_test {
+        command.args(["--exact", name]);
+    }
+    match mutant_id {
+        Some(id) => {
+            command.env(ACTIVE_MUTANT_VARIABLE, id.to_string());
+        }
+        None => {
+            command.env_remove(ACTIVE_MUTANT_VARIABLE);
+        }
+    }
+    stop_if_interrupted()?;
+    configure_process_group(&mut command);
+    let mut child = ProcessChild::new(command.spawn().map_err(|error| {
+        run_error(format!(
+            "could not run compiled test binary {}: {error}",
+            executable.display()
+        ))
+    })?);
+    match wait_for_process(&mut child, timeout)? {
+        ProcessOutcome::Exited(status) if status.success() => Ok(SchemataExecOutcome::Escaped),
+        ProcessOutcome::Exited(_) => Ok(SchemataExecOutcome::Killed),
+        ProcessOutcome::TimedOut => Ok(SchemataExecOutcome::TimedOut),
+    }
+}
+
+struct SchemataRunContext<'a> {
+    flags: &'a SchemataFlags,
+    timeout: Duration,
+    fallback_timeout: Duration,
+    execution: &'a TestExecution,
+    controls: &'a ExecutionControls,
+    counters: &'a Arc<ProgressCounters>,
+}
+
+fn finish_schemata_run(
+    plan: MutationPlan,
+    compiled: &mut CompiledSchemata,
+    run_context: &SchemataRunContext<'_>,
+) -> Result<Vec<MutationResult>, RunError> {
+    let workers = active_worker_count(
+        plan.candidates.len(),
+        run_context.execution,
+        run_context.controls,
+    );
+    log_worker_count(run_context.execution, workers);
+    let mut results = Vec::with_capacity(plan.candidates.len());
+    let mut schemata_items = Vec::new();
+    let mut fallback_items = Vec::new();
+    for (index, candidate) in plan.candidates.into_iter().enumerate() {
+        if candidate.test_selection == CandidateTestSelection::NotCovered {
+            results.push(IndexedResult {
+                index,
+                result: finalize_candidate(
+                    candidate,
+                    MutationState::NotCovered,
+                    None,
+                    run_context.execution,
+                    run_context.controls,
+                    run_context.counters,
+                ),
+            });
+        } else if compiled.included_ids.contains(&(index as u32)) {
+            schemata_items.push(IndexedCandidate { index, candidate });
+        } else {
+            fallback_items.push(IndexedCandidate { index, candidate });
+        }
+    }
+    let (schemata_results, extra_fallback) =
+        run_schemata_batch(schemata_items, compiled, workers, run_context)?;
+    results.extend(schemata_results);
+    fallback_items.extend(extra_fallback);
+    if !fallback_items.is_empty() {
+        let fallback_results = run_schemata_fallbacks(fallback_items, compiled, run_context)?;
+        results.extend(fallback_results);
+    }
+    Ok(results_in_plan_order(results))
+}
+
+fn run_schemata_batch(
+    items: Vec<IndexedCandidate>,
+    compiled: &mut CompiledSchemata,
+    workers: usize,
+    run_context: &SchemataRunContext<'_>,
+) -> Result<(Vec<IndexedResult>, Vec<IndexedCandidate>), RunError> {
+    if workers < 2 || items.len() < 2 || compiled.uses_manifest_dir {
+        return run_schemata_sequential(items, compiled, run_context);
+    }
+    run_schemata_parallel(items, compiled, workers, run_context)
+}
+
+fn run_schemata_sequential(
+    items: Vec<IndexedCandidate>,
+    compiled: &mut CompiledSchemata,
+    run_context: &SchemataRunContext<'_>,
+) -> Result<(Vec<IndexedResult>, Vec<IndexedCandidate>), RunError> {
+    let mut results = Vec::with_capacity(items.len());
+    let mut fallbacks = Vec::new();
+    for item in items {
+        stop_if_interrupted()?;
+        log_candidate_start(run_context.execution, &item.candidate);
+        let target = SchemataExecTarget {
+            executables: &compiled.executables,
+            compiled_root: compiled.temporary.path(),
+            worker_root: compiled.temporary.path(),
+            fallback_package_dir: &compiled.package_directory,
+            libtest_args: &run_context.flags.libtest_args,
+        };
+        let outcome = run_schemata_executables(
+            &target,
+            Some(item.index as u32),
+            &item.candidate.test_selection,
+            run_context.timeout,
+        )?;
+        compiled.snapshot.restore(None).map_err(run_error)?;
+        match outcome {
+            SchemataExecOutcome::Unsupported => fallbacks.push(item),
+            outcome => {
+                let (state, error) = schemata_outcome_state(outcome, run_context.timeout);
+                results.push(IndexedResult {
+                    index: item.index,
+                    result: finalize_candidate_after_start(
+                        item.candidate,
+                        state,
+                        error,
+                        run_context.execution,
+                        run_context.controls,
+                        run_context.counters,
+                    ),
+                });
+            }
+        }
+    }
+    Ok((results, fallbacks))
+}
+
+struct ParallelSchemataContext<'a> {
+    executables: &'a [CompiledTestExecutable],
+    workspace: &'a Workspace,
+    compiled_root: &'a Path,
+    snapshot_template: &'a WorkspaceSnapshot,
+    libtest_args: &'a [String],
+    timeout: Duration,
+    queue: Mutex<VecDeque<IndexedCandidate>>,
+    completed: Mutex<Vec<(IndexedCandidate, SchemataExecOutcome)>>,
+}
+
+struct ParallelSchemataOutput {
+    completed: Vec<(IndexedCandidate, SchemataExecOutcome)>,
+    remaining: Vec<IndexedCandidate>,
+    dirtied: bool,
+}
+
+fn run_schemata_parallel(
+    items: Vec<IndexedCandidate>,
+    compiled: &mut CompiledSchemata,
+    workers: usize,
+    run_context: &SchemataRunContext<'_>,
+) -> Result<(Vec<IndexedResult>, Vec<IndexedCandidate>), RunError> {
+    let output = execute_schemata_workers(
+        items,
+        compiled,
+        &run_context.flags.libtest_args,
+        workers,
+        run_context.timeout,
+    )?;
+    if output.dirtied {
+        compiled.snapshot.restore(None).map_err(run_error)?;
+        let mut rerun: Vec<IndexedCandidate> = output
+            .completed
+            .into_iter()
+            .map(|(item, _)| item)
+            .chain(output.remaining)
+            .collect();
+        rerun.sort_by_key(|item| item.index);
+        return run_schemata_sequential(rerun, compiled, run_context);
+    }
+    Ok(finalize_parallel_schemata_outcomes(
+        output.completed,
+        run_context,
+    ))
+}
+
+fn execute_schemata_workers(
+    items: Vec<IndexedCandidate>,
+    compiled: &mut CompiledSchemata,
+    libtest_args: &[String],
+    workers: usize,
+    timeout: Duration,
+) -> Result<ParallelSchemataOutput, RunError> {
+    let context = ParallelSchemataContext {
+        executables: &compiled.executables,
+        workspace: &compiled.workspace,
+        compiled_root: compiled.temporary.path(),
+        snapshot_template: &compiled.snapshot,
+        libtest_args,
+        timeout,
+        queue: Mutex::new(VecDeque::from(items)),
+        completed: Mutex::new(Vec::new()),
+    };
+    let worker_error: Result<(), RunError> = thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| scope.spawn(|| run_schemata_worker_loop(&context)))
+            .collect();
+        join_unit_handles(handles)
+    });
+    let ParallelSchemataContext {
+        queue, completed, ..
+    } = context;
+    worker_error?;
+    stop_if_interrupted()?;
+    let compiled_dirtied = compiled.snapshot.restore(None).map_err(run_error)?;
+    let completed = completed
+        .into_inner()
+        .map_err(|_| run_error("schemata result lock poisoned"))?;
+    let remaining = queue
+        .into_inner()
+        .map_err(|_| run_error("schemata worker queue poisoned"))?
+        .into_iter()
+        .collect();
+    Ok(ParallelSchemataOutput {
+        completed,
+        remaining,
+        dirtied: compiled_dirtied,
+    })
+}
+
+fn run_schemata_worker_loop(context: &ParallelSchemataContext<'_>) -> Result<(), RunError> {
+    let temporary = TemporaryWorkspace::create()?;
+    let mut snapshot = context
+        .snapshot_template
+        .materialize_into(temporary.path())
+        .map_err(run_error)?;
+    let worker_package_dir = copied_package_directory(context.workspace, temporary.path())?;
+    while !mutation_run_was_interrupted() {
+        let next = context
+            .queue
+            .lock()
+            .map_err(|_| run_error("schemata worker queue stopped"))?
+            .pop_front();
+        let Some(item) = next else {
+            return Ok(());
+        };
+        let target = SchemataExecTarget {
+            executables: context.executables,
+            compiled_root: context.compiled_root,
+            worker_root: temporary.path(),
+            fallback_package_dir: &worker_package_dir,
+            libtest_args: context.libtest_args,
+        };
+        let outcome = run_schemata_executables(
+            &target,
+            Some(item.index as u32),
+            &item.candidate.test_selection,
+            context.timeout,
+        )?;
+        snapshot.restore(None).map_err(run_error)?;
+        context
+            .completed
+            .lock()
+            .map_err(|_| run_error("schemata result lock poisoned"))?
+            .push((item, outcome));
+    }
+    Ok(())
+}
+
+fn join_unit_handles(
+    handles: Vec<thread::ScopedJoinHandle<'_, Result<(), RunError>>>,
+) -> Result<(), RunError> {
+    let mut first_error = None;
+    for handle in handles {
+        match handle.join() {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => record_worker_error(&mut first_error, error),
+            Err(_) => record_worker_error(
+                &mut first_error,
+                run_error("schemata worker stopped unexpectedly"),
+            ),
+        }
+    }
+    first_error.map_or(Ok(()), Err)
+}
+
+fn finalize_parallel_schemata_outcomes(
+    completed: Vec<(IndexedCandidate, SchemataExecOutcome)>,
+    run_context: &SchemataRunContext<'_>,
+) -> (Vec<IndexedResult>, Vec<IndexedCandidate>) {
+    let mut results = Vec::with_capacity(completed.len());
+    let mut fallbacks = Vec::new();
+    for (item, outcome) in completed {
+        if matches!(outcome, SchemataExecOutcome::Unsupported) {
+            fallbacks.push(item);
+            continue;
+        }
+        log_candidate_start(run_context.execution, &item.candidate);
+        let (state, error) = schemata_outcome_state(outcome, run_context.timeout);
+        results.push(IndexedResult {
+            index: item.index,
+            result: finalize_candidate_after_start(
+                item.candidate,
+                state,
+                error,
+                run_context.execution,
+                run_context.controls,
+                run_context.counters,
+            ),
+        });
+    }
+    (results, fallbacks)
+}
+
+fn run_schemata_fallbacks(
+    fallback_items: Vec<IndexedCandidate>,
+    compiled: &mut CompiledSchemata,
+    run_context: &SchemataRunContext<'_>,
+) -> Result<Vec<IndexedResult>, RunError> {
+    for (path, original) in &compiled.originals {
+        let copied = copied_path(&compiled.workspace, compiled.temporary.path(), path)?;
+        write_scratch_file(compiled.temporary.path(), &copied, original.as_bytes()).map_err(
+            |error| run_error(format!("could not restore {}: {error}", copied.display())),
+        )?;
+        let permissions = fs::metadata(path)
+            .map_err(|error| run_error(format!("could not inspect {}: {error}", path.display())))?
+            .permissions();
+        fs::set_permissions(&copied, permissions).map_err(|error| {
+            run_error(format!(
+                "could not restore permissions on {}: {error}",
+                copied.display()
+            ))
+        })?;
+    }
+    let snapshot = capture_scratch_snapshot(compiled.temporary.path())?;
+    let warm = WarmBuilds::default();
+    let scratch = WorkerScratch {
+        temporary: compiled.temporary.take(),
+        workspace_root: compiled.workspace.root.clone(),
+        layout_root: compiled.workspace.layout_root.clone(),
+        copied_workspace: compiled.copied_workspace.clone(),
+        dirty: None,
+        crate_prefixes: compiled.workspace.crate_prefixes.clone(),
+        snapshot,
+    };
+    warm.insert(scratch)?;
+    let indices: Vec<usize> = fallback_items.iter().map(|item| item.index).collect();
+    let candidates: Vec<MutationCandidate> = fallback_items
+        .into_iter()
+        .map(|item| item.candidate)
+        .collect();
+    let mut fallback_exec = run_context.execution.clone();
+    fallback_exec.cargo_profile = CargoTestProfile::SchemataFast;
+    let workers = active_worker_count(candidates.len(), &fallback_exec, run_context.controls);
+    fallback_exec.build_jobs = NonZeroUsize::new(cargo_build_jobs(workers));
+    let raw_results = if workers < 2 {
+        test_candidates_sequential(
+            candidates,
+            run_context.fallback_timeout,
+            &fallback_exec,
+            run_context.controls,
+            run_context.counters,
+            &warm,
+        )?
+    } else {
+        warm.seed_each_worker()?;
+        test_candidates_in_parallel(
+            candidates,
+            workers,
+            run_context.fallback_timeout,
+            &fallback_exec,
+            run_context.controls,
+            run_context.counters,
+            &warm,
+        )?
+    };
+    Ok(indices
+        .into_iter()
+        .zip(raw_results)
+        .map(|(index, result)| IndexedResult { index, result })
+        .collect())
+}
+
+fn schemata_outcome_state(
+    outcome: SchemataExecOutcome,
+    timeout: Duration,
+) -> (MutationState, Option<String>) {
+    match outcome {
+        SchemataExecOutcome::Escaped => (MutationState::Escaped, None),
+        SchemataExecOutcome::Killed => (MutationState::Killed, None),
+        SchemataExecOutcome::TimedOut => (
+            MutationState::Errored,
+            Some(format!(
+                "cargo test timed out after {} seconds",
+                timeout.as_secs()
+            )),
+        ),
+        SchemataExecOutcome::Unsupported => (MutationState::Errored, None),
+    }
+}
+
+fn finalize_candidate(
+    candidate: MutationCandidate,
+    state: MutationState,
+    error: Option<String>,
+    execution: &TestExecution,
+    controls: &ExecutionControls,
+    counters: &ProgressCounters,
+) -> MutationResult {
+    log_candidate_start(execution, &candidate);
+    finalize_candidate_after_start(candidate, state, error, execution, controls, counters)
+}
+
+fn finalize_candidate_after_start(
+    candidate: MutationCandidate,
+    state: MutationState,
+    error: Option<String>,
+    execution: &TestExecution,
+    controls: &ExecutionControls,
+    counters: &ProgressCounters,
+) -> MutationResult {
+    log_candidate_finish(execution, controls, &candidate, state);
+    counters.record(state);
+    MutationResult {
+        source: candidate.evidence.source,
+        source_root: candidate.workspace.source_root.clone(),
+        stable_id: candidate.evidence.stable_id.into_string(),
+        blacklist_checksum: candidate.evidence.blacklist_checksum.into_string(),
+        line: candidate.evidence.line,
+        mutator: candidate.mutator,
+        diff: candidate.evidence.diff,
+        state,
+        error,
+    }
+}
+
 fn validate_adaptive_timeout(
     execution: &TestExecution,
     controls: &ExecutionControls,
@@ -1387,6 +2552,7 @@ fn test_clean_layout(
         .ok_or_else(|| run_error("clean suite needs at least one workspace"))?;
     let temporary = TemporaryWorkspace::create()?;
     let copied_workspace = copy_workspace(workspace, temporary.path())?;
+    let snapshot = capture_scratch_snapshot(temporary.path())?;
     let mut longest = Duration::ZERO;
     for package in workspaces {
         stop_if_interrupted()?;
@@ -1426,8 +2592,9 @@ fn test_clean_layout(
         copied_workspace,
         dirty: None,
         crate_prefixes,
+        snapshot,
     };
-    scratch.reset_for_next_mutant(workspace)?;
+    scratch.reset_after_mutant()?;
     Ok((longest, scratch))
 }
 
@@ -1541,7 +2708,8 @@ fn mutation_plan(
     changed_lines: Option<&ChangedLines>,
     blacklist: &mut Blacklist,
 ) -> Result<MutationPlan, RunError> {
-    let sources = find_rust_sources(targets).map_err(source_error)?;
+    let (sources, discovered_metadata) =
+        find_rust_sources_with_metadata(targets).map_err(source_error)?;
     if sources.is_empty() {
         return Err(run_error(
             "could not find any suitable Rust production source files",
@@ -1549,7 +2717,10 @@ fn mutation_plan(
     }
     let mut workspaces = Vec::new();
     let mut candidates = Vec::new();
-    let mut metadata_cache = Vec::new();
+    let mut metadata_cache: Vec<CachedMetadata> = discovered_metadata
+        .into_iter()
+        .map(CachedMetadata::new)
+        .collect();
     let mut workspace_cache = Vec::new();
     for source in sources {
         let source = fs::canonicalize(&source).map_err(|error| {
@@ -1565,60 +2736,168 @@ fn mutation_plan(
         if !filters.allows_source(&source, &workspace.source_root) {
             continue;
         }
-        let text = fs::read_to_string(&source)
-            .map_err(|error| run_error(format!("could not read {}: {error}", source.display())))?;
-        let parsed = syn::parse_file(&text).ok();
+        let loaded = load_source_for_plan(&source)?;
+        let text = loaded.text();
+        let lines: Vec<&str> = text.split_inclusive('\n').collect();
+        let starts = crate::evidence::line_starts(&lines);
+        let parsed = loaded.parsed();
         let source_filter = filters
-            .for_source(&source, &text, parsed.as_ref())
+            .for_source(&source, text, parsed, Some(&starts))
             .map_err(run_error)?;
         if source_filter.skips_source() {
             continue;
         }
-        let lines: Vec<&str> = text.split_inclusive('\n').collect();
-        let starts = crate::evidence::line_starts(&lines);
+        let source_rel = relative_source_path(&source, &workspace.source_root)?;
+        let source_name = portable_path_str(&source_rel);
         workspaces.push(workspace.clone());
         let scope = CandidateScope {
             workspace: &workspace,
             source: &source,
-            text: &text,
+            source_rel: &source_rel,
+            source_name: &source_name,
+            text,
             lines: &lines,
             line_starts: &starts,
             filter: &source_filter,
-            parsed: parsed.as_ref(),
+            parsed,
             changed_lines,
         };
+        let before_file = candidates.len();
         add_source_candidates(&mut candidates, registry, &scope, blacklist)?;
+        deduplicate_file_candidates(&mut candidates, before_file);
     }
-    deduplicate_candidates(&mut candidates);
     Ok(MutationPlan {
         workspaces,
         candidates,
     })
 }
 
-fn deduplicate_candidates(candidates: &mut Vec<MutationCandidate>) {
-    let mut seen = BTreeSet::new();
-    candidates.retain(|candidate| {
-        let (range, replacement) = candidate.mutation.identity();
-        seen.insert((
-            candidate.source.clone(),
-            range.start,
-            range.end,
-            replacement.to_owned(),
-        ))
-    });
+enum LoadedSource {
+    Cached(std::rc::Rc<String>, Option<std::rc::Rc<syn::File>>),
+    Owned(String, Option<syn::File>),
+}
+
+impl LoadedSource {
+    fn text(&self) -> &str {
+        match self {
+            Self::Cached(text, _) => text.as_str(),
+            Self::Owned(text, _) => text.as_str(),
+        }
+    }
+
+    fn parsed(&self) -> Option<&syn::File> {
+        match self {
+            Self::Cached(_, parsed) => parsed.as_deref(),
+            Self::Owned(_, parsed) => parsed.as_ref(),
+        }
+    }
+}
+
+fn load_source_for_plan(source: &Path) -> Result<LoadedSource, RunError> {
+    if let Some((text, parsed)) = take_cached_source(source) {
+        return Ok(LoadedSource::Cached(text, parsed));
+    }
+    let text = fs::read_to_string(source)
+        .map_err(|error| run_error(format!("could not read {}: {error}", source.display())))?;
+    let parsed = syn::parse_file(&text).ok();
+    Ok(LoadedSource::Owned(text, parsed))
+}
+
+fn relative_source_path(source: &Path, source_root: &Path) -> Result<PathBuf, RunError> {
+    source
+        .strip_prefix(source_root)
+        .map(Path::to_path_buf)
+        .map_err(|_| {
+            run_error(format!(
+                "path is outside the stable source root: {}",
+                source.display()
+            ))
+        })
+}
+
+fn deduplicate_file_candidates(candidates: &mut Vec<MutationCandidate>, start_index: usize) {
+    let mut seen = HashSet::<(usize, usize, String)>::with_capacity(
+        candidates.len().saturating_sub(start_index),
+    );
+    let end = candidates.len();
+    let mut write = start_index;
+    for read in start_index..end {
+        let (range, replacement) = candidates[read].mutation.identity();
+        if seen.insert((range.start, range.end, replacement.to_owned())) {
+            if write != read {
+                candidates.swap(write, read);
+            }
+            write += 1;
+        }
+    }
+    candidates.truncate(write);
+}
+
+struct CachedMetadata {
+    metadata: Metadata,
+    package_roots: Vec<(PathBuf, usize, usize)>,
+}
+
+impl CachedMetadata {
+    fn new(metadata: Metadata) -> Self {
+        let mut package_roots = Vec::new();
+        for (pkg_index, package) in metadata.packages.iter().enumerate() {
+            if !metadata.workspace_members.contains(&package.id) {
+                continue;
+            }
+            for target in &package.targets {
+                let Some(parent) = target.src_path.parent() else {
+                    continue;
+                };
+                if let Ok(canonical) = fs::canonicalize(parent.as_std_path()) {
+                    let depth = canonical.components().count();
+                    package_roots.push((canonical, depth, pkg_index));
+                }
+            }
+        }
+        Self {
+            metadata,
+            package_roots,
+        }
+    }
+
+    fn package_for(&self, source: &Path) -> Result<CargoPackage, RunError> {
+        let pkg_index = self
+            .package_roots
+            .iter()
+            .filter(|(root, _, _)| source.starts_with(root))
+            .max_by_key(|(_, depth, _)| *depth)
+            .map(|(_, _, pkg_index)| *pkg_index)
+            .ok_or_else(|| {
+                run_error(format!(
+                    "could not find the Cargo package that owns {}",
+                    source.display()
+                ))
+            })?;
+        let package = &self.metadata.packages[pkg_index];
+        let manifest = fs::canonicalize(package.manifest_path.as_std_path()).map_err(|error| {
+            run_error(format!(
+                "could not resolve {}: {error}",
+                package.manifest_path
+            ))
+        })?;
+        Ok(CargoPackage {
+            manifest,
+            name: package.name.to_string(),
+        })
+    }
 }
 
 fn workspace_for(
     source: &Path,
-    metadata_cache: &mut Vec<Metadata>,
+    metadata_cache: &mut Vec<CachedMetadata>,
     workspace_cache: &mut Vec<Arc<Workspace>>,
 ) -> Result<Arc<Workspace>, RunError> {
-    let metadata = if let Some(metadata) = metadata_cache
+    let cached = if let Some(cached) = metadata_cache
         .iter()
-        .find(|metadata| package_for(metadata, source).is_ok())
+        .find(|cached| cached.package_for(source).is_ok())
     {
-        metadata
+        cached
     } else {
         let directory = source.parent().ok_or_else(|| {
             run_error(format!(
@@ -1632,18 +2911,18 @@ fn workspace_for(
             })?;
             metadata_for_directory(&current, source)
         })?;
-        metadata_cache.push(metadata);
+        metadata_cache.push(CachedMetadata::new(metadata));
         metadata_cache
             .last()
             .expect("metadata cache must contain the inserted value")
     };
-    let package = package_for(metadata, source)?;
+    let package = cached.package_for(source)?;
     if let Some(workspace) = workspace_cache.iter().find(|workspace| {
         workspace.manifest == package.manifest && source.starts_with(&workspace.root)
     }) {
         return Ok(workspace.clone());
     }
-    let workspace = Arc::new(workspace_from_metadata(source, metadata, package)?);
+    let workspace = Arc::new(workspace_from_metadata(source, &cached.metadata, package)?);
     workspace_cache.push(workspace.clone());
     Ok(workspace)
 }
@@ -1762,40 +3041,6 @@ fn metadata_for_directory(directory: &Path, source: &Path) -> Result<Metadata, R
                 source.display()
             ))
         })
-}
-
-fn package_for(metadata: &Metadata, source: &Path) -> Result<CargoPackage, RunError> {
-    let package = metadata
-        .packages
-        .iter()
-        .filter_map(|package| {
-            let source_root = package
-                .targets
-                .iter()
-                .filter_map(|target| target.src_path.parent())
-                .filter_map(|path| fs::canonicalize(path.as_std_path()).ok())
-                .filter(|path| source.starts_with(path))
-                .max_by_key(|path| path.components().count())?;
-            Some((source_root, package))
-        })
-        .max_by_key(|(source_root, _)| source_root.components().count())
-        .map(|(_, package)| package)
-        .ok_or_else(|| {
-            run_error(format!(
-                "could not find the Cargo package that owns {}",
-                source.display()
-            ))
-        })?;
-    let manifest = fs::canonicalize(package.manifest_path.as_std_path()).map_err(|error| {
-        run_error(format!(
-            "could not resolve {}: {error}",
-            package.manifest_path
-        ))
-    })?;
-    Ok(CargoPackage {
-        manifest,
-        name: package.name.to_string(),
-    })
 }
 
 struct CargoPackage {
@@ -1994,6 +3239,9 @@ fn add_metadata_paths(
 ) -> Result<(), RunError> {
     build_targets.insert(metadata_target_directory(metadata)?);
     for package in &metadata.packages {
+        if !metadata.workspace_members.contains(&package.id) {
+            continue;
+        }
         manifests.insert(
             fs::canonicalize(package.manifest_path.as_std_path()).map_err(|error| {
                 run_error(format!(
@@ -2327,6 +3575,8 @@ fn source_error(error: SourceError) -> RunError {
 struct CandidateScope<'a> {
     workspace: &'a Arc<Workspace>,
     source: &'a Path,
+    source_rel: &'a Path,
+    source_name: &'a str,
     text: &'a str,
     lines: &'a [&'a str],
     line_starts: &'a [usize],
@@ -2344,16 +3594,32 @@ fn add_source_candidates(
     let Some(file) = scope.parsed else {
         return Ok(());
     };
+    let fused_mask = enabled_fused_mask(registry);
+    let mut fused_buckets: Option<[Vec<Mutation>; FUSED_COUNT]> = (fused_mask.count_ones() >= 2)
+        .then(|| collect_fused_mutations(scope.text, file, fused_mask));
     for name in registry.names() {
-        let mutator = registry
-            .get(name)
-            .expect("registered mutator name must resolve to a mutator");
+        let syntax_is_guaranteed = registry.guarantees_valid_syntax(name);
+        let mutations = if let (true, Some(buckets), Some(slot)) = (
+            syntax_is_guaranteed,
+            fused_buckets.as_mut(),
+            fused_slot(name),
+        ) {
+            std::mem::take(&mut buckets[slot])
+        } else {
+            let mutator = registry
+                .get(name)
+                .expect("registered mutator name must resolve to a mutator");
+            if syntax_is_guaranteed {
+                mutator.mutations_from_parsed(scope.text, file)
+            } else {
+                mutator.mutations(scope.text)
+            }
+        };
         add_mutator_candidates(
             candidates,
             name,
-            mutator,
-            registry.guarantees_valid_syntax(name),
-            file,
+            mutations,
+            syntax_is_guaranteed,
             scope,
             blacklist,
         )?;
@@ -2361,55 +3627,58 @@ fn add_source_candidates(
     Ok(())
 }
 
+fn enabled_fused_mask(registry: &Registry) -> u32 {
+    let mut mask = 0u32;
+    for name in registry.names() {
+        if registry.guarantees_valid_syntax(name) {
+            if let Some(slot) = fused_slot(name) {
+                mask |= 1u32 << slot;
+            }
+        }
+    }
+    mask
+}
+
 fn add_mutator_candidates(
     candidates: &mut Vec<MutationCandidate>,
     name: &str,
-    mutator: &dyn Mutator,
+    mutations: Vec<Mutation>,
     syntax_is_guaranteed: bool,
-    file: &syn::File,
     scope: &CandidateScope<'_>,
     blacklist: &mut Blacklist,
 ) -> Result<(), RunError> {
-    let mutations = if syntax_is_guaranteed {
-        mutator.mutations_from_parsed(scope.text, file)
-    } else {
-        mutator.mutations(scope.text)
-    };
-    let mut seen_stable_ids = BTreeSet::new();
+    let mut seen_stable_ids = HashSet::<[u8; 16]>::with_capacity(mutations.len());
     for mutation in mutations {
         let (range, replacement) = mutation.identity();
-        // A mutant whose applied text equals the source text is no mutation.
         if scope.text.get(range.clone()) == Some(replacement) {
             continue;
         }
-        if !syntax_is_guaranteed {
-            let Some(changed_source) = mutation.apply(scope.text) else {
-                continue;
-            };
-            if syn::parse_file(&changed_source).is_err() {
-                continue;
-            }
-        }
-        let base_evidence = mutation_evidence_at(scope, name, &mutation, None)?;
-        // Keep the established ID for unique evidence. Add the source range
-        // when repeated evidence needs a location-specific identity.
-        let location = (!seen_stable_ids.insert(base_evidence.stable_id.as_str().to_owned()))
-            .then_some(range.clone());
-        if !scope.filter.allows_mutation(name, &range) {
+        if !syntax_is_guaranteed && !custom_mutation_has_valid_syntax(&mutation, scope.text) {
             continue;
         }
-        let evidence = location.as_ref().map_or(Ok(base_evidence), |location| {
-            mutation_evidence_at(scope, name, &mutation, Some(location))
-        })?;
-        if scope
-            .changed_lines
-            .is_some_and(|lines| !lines.includes(scope.source, evidence.line))
-        {
+        let allowed_by_filter = scope.filter.allows_mutation(name, &range);
+        let input = EvidencePlanInput {
+            source_rel: scope.source_rel,
+            source_name: scope.source_name,
+            mutator: name,
+            mutation: &mutation,
+            text: scope.text,
+            source_lines: SourceLines {
+                lines: scope.lines,
+                starts: scope.line_starts,
+            },
+        };
+        let Some(evidence) =
+            plan_candidate_evidence(&input, &mut seen_stable_ids, |line, checksum| {
+                allowed_by_filter
+                    && scope
+                        .changed_lines
+                        .is_none_or(|lines| lines.includes(scope.source, line))
+                    && !blacklist.contains(checksum)
+            })
+        else {
             continue;
-        }
-        if blacklist.contains(&evidence.blacklist_checksum) {
-            continue;
-        }
+        };
         candidates.push(MutationCandidate {
             workspace: scope.workspace.clone(),
             source: scope.source.to_path_buf(),
@@ -2422,25 +3691,10 @@ fn add_mutator_candidates(
     Ok(())
 }
 
-fn mutation_evidence_at(
-    scope: &CandidateScope<'_>,
-    name: &str,
-    mutation: &Mutation,
-    location: Option<&Range<usize>>,
-) -> Result<MutationEvidence, RunError> {
-    mutation_evidence_internal(
-        &scope.workspace.source_root,
-        scope.source,
-        name,
-        mutation,
-        scope.text,
-        crate::evidence::SourceLines {
-            lines: scope.lines,
-            starts: scope.line_starts,
-        },
-        location,
-    )
-    .map_err(run_error)
+fn custom_mutation_has_valid_syntax(mutation: &Mutation, text: &str) -> bool {
+    mutation
+        .apply(text)
+        .is_some_and(|changed| syn::parse_file(&changed).is_ok())
 }
 
 fn test_candidate(
@@ -2533,14 +3787,14 @@ fn test_candidate_state(
     if candidate.test_selection == CandidateTestSelection::NotCovered {
         return Ok((MutationState::NotCovered, None));
     }
-    if reuses_worker_scratch(execution, controls) {
+    if reuses_worker_scratch(controls) {
         return test_candidate_with_scratch(candidate, timeout, execution, scratch, warm);
     }
     test_candidate_in_fresh_workspace(candidate, timeout, execution, controls)
 }
 
-fn reuses_worker_scratch(execution: &TestExecution, controls: &ExecutionControls) -> bool {
-    execution.uses_cargo() && !controls.no_exec && !controls.keep_temporary
+fn reuses_worker_scratch(controls: &ExecutionControls) -> bool {
+    !controls.no_exec && !controls.keep_temporary
 }
 
 fn test_candidate_in_fresh_workspace(
@@ -2588,21 +3842,41 @@ fn test_candidate_with_scratch(
     scratch: &mut Option<WorkerScratch>,
     warm: &WarmBuilds,
 ) -> Result<(MutationState, Option<String>), RunError> {
+    if !execution.uses_cargo() && candidate.mutation.requires_compile_validation() {
+        return Ok((
+            MutationState::Skipped,
+            Some("mutant needs Cargo type validation before a custom command".to_owned()),
+        ));
+    }
     let area = prepare_worker_scratch(scratch, &candidate.workspace, warm)?;
-    // Reuse the in-memory original when the same source is mutated again so the
-    // hot path does not restore and re-read the file between mutants.
-    area.write_mutant(candidate)?;
-    let temporary = area.temporary.path().to_path_buf();
-    let copied_workspace = area.copied_workspace.clone();
-    let result = run_mutant_cargo_tests(
-        &temporary,
-        &copied_workspace,
-        &candidate.workspace,
-        &candidate.test_selection,
-        timeout,
-        execution,
-    );
-    match area.reset_for_next_mutant(&candidate.workspace) {
+    let result = match &execution.command {
+        TestCommand::Cargo => {
+            write_scratch_mutant(area, candidate)?;
+            let temporary = area.temporary.path().to_path_buf();
+            let copied_workspace = area.copied_workspace.clone();
+            run_mutant_cargo_tests(
+                &temporary,
+                &copied_workspace,
+                &candidate.workspace,
+                &candidate.test_selection,
+                timeout,
+                execution,
+            )
+        }
+        TestCommand::Custom(command) => {
+            let sources = write_scratch_custom_mutant(area, candidate)?;
+            let copied_workspace = area.copied_workspace.clone();
+            run_custom_command(
+                command,
+                &copied_workspace,
+                &candidate.workspace,
+                &sources,
+                execution,
+                timeout,
+            )
+        }
+    };
+    match area.reset_after_mutant() {
         Ok(()) => result,
         Err(reset) => match result {
             Ok(_) => Err(reset),
@@ -2924,7 +4198,7 @@ fn run_cargo_command(
 ) -> Result<CargoCommandOutcome, RunError> {
     let manifest = copied_path(workspace, temporary, &workspace.manifest)?;
     let diagnostic_path = temporary.join("cargo-stderr");
-    let diagnostics = fs::File::create(&diagnostic_path).map_err(|error| {
+    let diagnostics = create_scratch_file(temporary, &diagnostic_path).map_err(|error| {
         run_error(format!(
             "could not create Cargo diagnostic output {}: {error}",
             diagnostic_path.display()
@@ -2949,6 +4223,9 @@ fn run_cargo_command(
         .stderr(Stdio::from(diagnostics));
     if let Some(jobs) = execution.build_jobs {
         command.arg("-j").arg(jobs.get().to_string());
+    }
+    if execution.cargo_profile == CargoTestProfile::SchemataFast {
+        apply_fast_test_profile(&mut command);
     }
     if let Some(cargo_home) = &workspace.cargo_home {
         command.env("CARGO_HOME", copied_path(workspace, temporary, cargo_home)?);
@@ -3053,25 +4330,151 @@ fn wait_for_process(
     child: &mut ProcessChild,
     timeout: Duration,
 ) -> Result<ProcessOutcome, RunError> {
-    let started = Instant::now();
+    if let Some(status) = child.try_wait()? {
+        return Ok(ProcessOutcome::Exited(status));
+    }
+    let deadline = Instant::now().checked_add(timeout);
+    #[cfg(target_os = "linux")]
+    if let Some(outcome) = wait_for_process_pidfd(child, deadline)? {
+        return Ok(outcome);
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(outcome) = wait_for_process_kqueue(child, deadline)? {
+        return Ok(outcome);
+    }
+    wait_for_process_poll(child, deadline)
+}
+
+fn wait_for_process_poll(
+    child: &mut ProcessChild,
+    deadline: Option<Instant>,
+) -> Result<ProcessOutcome, RunError> {
     let mut interval = Duration::from_millis(1);
     let max_interval = Duration::from_millis(5);
     loop {
-        if let Some(status) = child.try_wait()? {
-            return Ok(ProcessOutcome::Exited(status));
+        if let Some(outcome) = check_wait_state(child, deadline)? {
+            return Ok(outcome);
         }
-        if mutation_run_was_interrupted() {
-            child.stop_and_reap()?;
-            return Err(run_error("mutation run interrupted"));
-        }
-        let elapsed = started.elapsed();
-        if elapsed >= timeout {
-            child.stop_and_reap()?;
-            return Ok(ProcessOutcome::TimedOut);
-        }
-        let remaining = timeout - elapsed;
-        thread::sleep(interval.min(remaining));
+        let sleep_for = wait_slice(deadline, interval);
+        thread::sleep(sleep_for);
         interval = (interval * 2).min(max_interval);
+    }
+}
+
+fn wait_slice(deadline: Option<Instant>, cap: Duration) -> Duration {
+    match deadline {
+        Some(limit) => limit.saturating_duration_since(Instant::now()).min(cap),
+        None => cap,
+    }
+}
+
+fn check_wait_state(
+    child: &mut ProcessChild,
+    deadline: Option<Instant>,
+) -> Result<Option<ProcessOutcome>, RunError> {
+    if let Some(status) = child.try_wait()? {
+        return Ok(Some(ProcessOutcome::Exited(status)));
+    }
+    if mutation_run_was_interrupted() {
+        child.stop_and_reap()?;
+        return Err(run_error("mutation run interrupted"));
+    }
+    if deadline.is_some_and(|limit| Instant::now() >= limit) {
+        child.stop_and_reap()?;
+        return Ok(Some(ProcessOutcome::TimedOut));
+    }
+    Ok(None)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct OwnedRawFd(libc::c_int);
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl Drop for OwnedRawFd {
+    fn drop(&mut self) {
+        unsafe {
+            libc::close(self.0);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn wait_for_process_pidfd(
+    child: &mut ProcessChild,
+    deadline: Option<Instant>,
+) -> Result<Option<ProcessOutcome>, RunError> {
+    let Ok(pid) = libc::pid_t::try_from(child.process.id()) else {
+        return Ok(None);
+    };
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0u32) as libc::c_int };
+    if fd < 0 {
+        return Ok(None);
+    }
+    let fd = OwnedRawFd(fd);
+    let max_slice = Duration::from_millis(50);
+    loop {
+        if let Some(outcome) = check_wait_state(child, deadline)? {
+            return Ok(Some(outcome));
+        }
+        let slice = wait_slice(deadline, max_slice);
+        let timeout_ms = slice.as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
+        let mut pollfd = libc::pollfd {
+            fd: fd.0,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ready = unsafe { libc::poll(&mut pollfd, 1, timeout_ms) };
+        if ready < 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+            return Ok(None);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn wait_for_process_kqueue(
+    child: &mut ProcessChild,
+    deadline: Option<Instant>,
+) -> Result<Option<ProcessOutcome>, RunError> {
+    let kq = unsafe { libc::kqueue() };
+    if kq < 0 {
+        return Ok(None);
+    }
+    let kq = OwnedRawFd(kq);
+    let change = libc::kevent {
+        ident: child.process.id() as usize,
+        filter: libc::EVFILT_PROC,
+        flags: libc::EV_ADD | libc::EV_ONESHOT,
+        fflags: libc::NOTE_EXIT,
+        data: 0,
+        udata: std::ptr::null_mut(),
+    };
+    let registered =
+        unsafe { libc::kevent(kq.0, &change, 1, std::ptr::null_mut(), 0, std::ptr::null()) };
+    if registered < 0 {
+        return Ok(None);
+    }
+    let max_slice = Duration::from_millis(50);
+    loop {
+        if let Some(outcome) = check_wait_state(child, deadline)? {
+            return Ok(Some(outcome));
+        }
+        let slice = wait_slice(deadline, max_slice);
+        let spec = libc::timespec {
+            tv_sec: slice.as_secs() as libc::time_t,
+            tv_nsec: slice.subsec_nanos() as libc::c_long,
+        };
+        let mut event = libc::kevent {
+            ident: 0,
+            filter: 0,
+            flags: 0,
+            fflags: 0,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        };
+        let ready = unsafe { libc::kevent(kq.0, std::ptr::null(), 0, &mut event, 1, &spec) };
+        if ready < 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+            return Ok(None);
+        }
     }
 }
 
@@ -3493,7 +4896,7 @@ fn remap_path_prefix_in_tree(
     }
     let from = path_remap_bytes(from_prefix);
     let to = path_remap_bytes(to_prefix);
-    remap_path_prefix_in_entry(root, &from, &to)
+    remap_path_prefix_in_entry(root, root, &from, &to, false)
 }
 
 fn path_remap_bytes(path: &Path) -> Vec<u8> {
@@ -3512,26 +4915,51 @@ fn path_to_bytes(path: &Path) -> Vec<u8> {
     path.to_string_lossy().into_owned().into_bytes()
 }
 
-fn remap_path_prefix_in_entry(path: &Path, from: &[u8], to: &[u8]) -> Result<(), RunError> {
+fn remap_path_prefix_in_entry(
+    root: &Path,
+    path: &Path,
+    from: &[u8],
+    to: &[u8],
+    in_target: bool,
+) -> Result<(), RunError> {
     let metadata = fs::symlink_metadata(path)
         .map_err(|error| run_error(format!("could not inspect {}: {error}", path.display())))?;
     if metadata.file_type().is_symlink() {
         return Ok(());
     }
     if metadata.is_dir() {
-        for entry in fs::read_dir(path)
-            .map_err(|error| run_error(format!("could not read {}: {error}", path.display())))?
-        {
-            stop_if_interrupted()?;
-            let entry = entry
-                .map_err(|error| run_error(format!("could not read workspace entry: {error}")))?;
-            remap_path_prefix_in_entry(&entry.path(), from, to)?;
-        }
+        return remap_directory_entries(root, path, from, to, in_target);
+    }
+    if !metadata.is_file() || (in_target && !should_remap_target_file(path)) {
         return Ok(());
     }
-    if !metadata.is_file() {
+    remap_file_prefix(path, from, to)
+}
+
+fn remap_directory_entries(
+    root: &Path,
+    path: &Path,
+    from: &[u8],
+    to: &[u8],
+    in_target: bool,
+) -> Result<(), RunError> {
+    let is_target =
+        in_target || (path.parent() == Some(root) && path.file_name() == Some("target".as_ref()));
+    if in_target && should_skip_target_remap_dir(path) {
         return Ok(());
     }
+    for entry in fs::read_dir(path)
+        .map_err(|error| run_error(format!("could not read {}: {error}", path.display())))?
+    {
+        stop_if_interrupted()?;
+        let entry =
+            entry.map_err(|error| run_error(format!("could not read workspace entry: {error}")))?;
+        remap_path_prefix_in_entry(root, &entry.path(), from, to, is_target)?;
+    }
+    Ok(())
+}
+
+fn remap_file_prefix(path: &Path, from: &[u8], to: &[u8]) -> Result<(), RunError> {
     let data = fs::read(path)
         .map_err(|error| run_error(format!("could not read {}: {error}", path.display())))?;
     let Some(updated) = replace_bytes(&data, from, to) else {
@@ -3541,22 +4969,58 @@ fn remap_path_prefix_in_entry(path: &Path, from: &[u8], to: &[u8]) -> Result<(),
         .map_err(|error| run_error(format!("could not write {}: {error}", path.display())))
 }
 
+fn should_skip_target_remap_dir(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name == "incremental")
+}
+
+fn should_remap_target_file(path: &Path) -> bool {
+    if path.extension().and_then(|ext| ext.to_str()) == Some("d") {
+        return true;
+    }
+    path.ancestors().any(|ancestor| {
+        ancestor
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name == ".fingerprint" || name == "build")
+    })
+}
+
 fn replace_bytes(input: &[u8], from: &[u8], to: &[u8]) -> Option<Vec<u8>> {
-    if from.is_empty() || !input.windows(from.len()).any(|window| window == from) {
+    let &first = from.first()?;
+    let mut index = find_subslice(input, first, from)?;
+    let mut output = Vec::with_capacity(input.len());
+    let mut cursor = 0;
+    loop {
+        output.extend_from_slice(&input[cursor..index]);
+        output.extend_from_slice(to);
+        cursor = index + from.len();
+        let Some(next) = find_subslice(&input[cursor..], first, from) else {
+            output.extend_from_slice(&input[cursor..]);
+            return Some(output);
+        };
+        index = cursor + next;
+    }
+}
+
+fn find_subslice(haystack: &[u8], first: u8, needle: &[u8]) -> Option<usize> {
+    if haystack.len() < needle.len() {
         return None;
     }
-    let mut output = Vec::with_capacity(input.len());
-    let mut rest = input;
-    while let Some((first, tail)) = rest.split_first() {
-        if rest.starts_with(from) {
-            output.extend_from_slice(to);
-            rest = &rest[from.len()..];
-            continue;
+    let last_start = haystack.len() - needle.len();
+    let mut offset = 0;
+    while offset <= last_start {
+        let rel = haystack[offset..=last_start]
+            .iter()
+            .position(|&byte| byte == first)?;
+        let candidate = offset + rel;
+        if haystack[candidate..candidate + needle.len()] == *needle {
+            return Some(candidate);
         }
-        output.push(*first);
-        rest = tail;
+        offset = candidate + 1;
     }
-    Some(output)
+    None
 }
 
 fn clone_tree_with_shared_dependencies(
@@ -3631,7 +5095,17 @@ fn clone_target_directory(
             continue;
         }
         if file_type.is_file() || file_type.is_symlink() {
-            link_or_copy(&from, &to)?;
+            if entry.file_name() == ".cargo-lock" {
+                fs::copy(&from, &to).map_err(|error| {
+                    run_error(format!(
+                        "could not copy {} to {}: {error}",
+                        from.display(),
+                        to.display()
+                    ))
+                })?;
+            } else {
+                link_or_copy(&from, &to)?;
+            }
         }
     }
     Ok(())
@@ -3660,7 +5134,7 @@ fn clone_target_profile(
             clone_profile_subdirectory(&from, &to, &name, crate_prefixes)?;
             continue;
         }
-        if is_crate_target_entry(&name, crate_prefixes) {
+        if name == ".cargo-lock" || is_crate_target_entry(&name, crate_prefixes) {
             fs::copy(&from, &to).map_err(|error| {
                 run_error(format!(
                     "could not copy {} to {}: {error}",
@@ -3721,7 +5195,7 @@ fn clone_deps_directory(
         let from = entry.path();
         let to = destination.join(entry.file_name());
         let name = entry.file_name().to_string_lossy().into_owned();
-        if is_crate_target_entry(&name, crate_prefixes) {
+        if name == ".cargo-lock" || is_crate_target_entry(&name, crate_prefixes) {
             fs::copy(&from, &to).map_err(|error| {
                 run_error(format!(
                     "could not copy {} to {}: {error}",
@@ -4029,17 +5503,32 @@ struct WorkerScratch {
     copied_workspace: PathBuf,
     dirty: Option<DirtySource>,
     crate_prefixes: Vec<String>,
+    snapshot: WorkspaceSnapshot,
 }
 
 struct DirtySource {
     path: PathBuf,
+    relative: PathBuf,
     original: String,
+    original_copy: Option<PathBuf>,
+}
+
+const SCRATCH_SKIP_TOP: &[&str] = &[
+    "target",
+    "original-source",
+    "cargo-stderr",
+    "cargo-messages",
+];
+
+fn capture_scratch_snapshot(root: &Path) -> Result<WorkspaceSnapshot, RunError> {
+    WorkspaceSnapshot::capture(root, SCRATCH_SKIP_TOP).map_err(run_error)
 }
 
 impl WorkerScratch {
     fn create(workspace: &Workspace) -> Result<Self, RunError> {
         let temporary = TemporaryWorkspace::create()?;
         let copied_workspace = copy_workspace(workspace, temporary.path())?;
+        let snapshot = capture_scratch_snapshot(temporary.path())?;
         Ok(Self {
             temporary,
             workspace_root: workspace.root.clone(),
@@ -4047,6 +5536,7 @@ impl WorkerScratch {
             copied_workspace,
             dirty: None,
             crate_prefixes: workspace.crate_prefixes.clone(),
+            snapshot,
         })
     }
 
@@ -4062,6 +5552,7 @@ impl WorkerScratch {
         // Manifests, Cargo config, and target fingerprints embed absolute paths
         // from the clean-suite template. Point them at this private copy.
         remap_path_prefix_in_tree(temporary.path(), template_root, temporary.path())?;
+        let snapshot = capture_scratch_snapshot(temporary.path())?;
         let copied_workspace = temporary.path().join(workspace_relative);
         Ok(Self {
             temporary,
@@ -4070,98 +5561,86 @@ impl WorkerScratch {
             copied_workspace,
             dirty: None,
             crate_prefixes: crate_prefixes.to_vec(),
+            snapshot,
         })
     }
 
-    /// Restores workspace files before the next mutant runs.
-    ///
-    /// The temporary target directory stays in place so Cargo can reuse its
-    /// build artifacts. Other temporary entries are copied again from the
-    /// original workspace so test side effects do not reach the next mutant.
-    fn reset_for_next_mutant(&mut self, workspace: &Workspace) -> Result<(), RunError> {
-        let temporary = self.temporary.path().to_path_buf();
-        remove_non_target_entries(&temporary)?;
-        self.copied_workspace = copy_workspace(workspace, &temporary)?;
-        self.dirty = None;
-        Ok(())
+    fn reset_after_mutant(&mut self) -> Result<(), RunError> {
+        let skip = self.dirty.as_ref().map(|dirty| dirty.relative.as_path());
+        self.snapshot.restore(skip).map(|_| ()).map_err(run_error)
     }
 
     fn restore_dirty(&mut self) -> Result<(), RunError> {
-        let Some(dirty) = self.dirty.take() else {
+        if self.dirty.take().is_none() {
             return Ok(());
-        };
-        fs::write(&dirty.path, dirty.original.as_bytes()).map_err(|error| {
-            run_error(format!(
-                "could not restore {}: {error}",
-                dirty.path.display()
-            ))
-        })
+        }
+        self.snapshot.restore(None).map(|_| ()).map_err(run_error)
     }
 
-    /// Writes one mutant into the scratch without a full restore/re-read cycle.
-    ///
-    /// When the previous mutant used the same source path, the original text is
-    /// already held in memory. The new mutant is built from that text and written
-    /// over the previous mutant bytes. A different source restores the prior file
-    /// first so isolation still holds across paths.
-    fn write_mutant(&mut self, candidate: &MutationCandidate) -> Result<(), RunError> {
-        let path = copied_path(
-            &candidate.workspace,
-            self.temporary.path(),
-            &candidate.source,
-        )?;
-        let reuse = self
-            .dirty
-            .as_ref()
-            .filter(|dirty| dirty.path == path)
-            .map(|dirty| dirty.original.clone());
-        let original = if let Some(original) = reuse {
-            original
-        } else {
+    fn ensure_dirty_for(
+        &mut self,
+        workspace: &Workspace,
+        source: &Path,
+    ) -> Result<&mut DirtySource, RunError> {
+        let path = copied_path(workspace, self.temporary.path(), source)?;
+        let reuse = self.dirty.as_ref().is_some_and(|dirty| dirty.path == path);
+        if !reuse {
             self.restore_dirty()?;
+            let relative = path
+                .strip_prefix(self.temporary.path())
+                .map_err(|_| {
+                    run_error(format!(
+                        "could not prepare scratch source {}",
+                        path.display()
+                    ))
+                })?
+                .to_path_buf();
             let original = fs::read_to_string(&path).map_err(|error| {
                 run_error(format!("could not read {}: {error}", path.display()))
             })?;
             self.dirty = Some(DirtySource {
-                path: path.clone(),
-                original: original.clone(),
+                path,
+                relative,
+                original,
+                original_copy: None,
             });
-            original
-        };
-        let mutant = apply_candidate_mutation(candidate, &original)?;
-        fs::write(&path, mutant)
-            .map_err(|error| run_error(format!("could not write {}: {error}", path.display())))
+        }
+        Ok(self.dirty.as_mut().expect("dirty source must be populated"))
     }
 }
 
-fn remove_non_target_entries(temporary: &Path) -> Result<(), RunError> {
-    for entry in fs::read_dir(temporary)
-        .map_err(|error| run_error(format!("could not read {}: {error}", temporary.display())))?
-    {
-        stop_if_interrupted()?;
-        let entry = entry.map_err(|error| {
-            run_error(format!("could not read temporary workspace entry: {error}"))
-        })?;
-        if entry.file_name() == "target" {
-            continue;
+fn write_scratch_mutant(
+    scratch: &mut WorkerScratch,
+    candidate: &MutationCandidate,
+) -> Result<(), RunError> {
+    let temporary = scratch.temporary.path().to_path_buf();
+    let dirty = scratch.ensure_dirty_for(&candidate.workspace, &candidate.source)?;
+    let mutant = apply_candidate_mutation(candidate, &dirty.original)?;
+    write_scratch_file(&temporary, &dirty.path, mutant.as_bytes())
+        .map_err(|error| run_error(format!("could not write {}: {error}", dirty.path.display())))
+}
+
+fn write_scratch_custom_mutant(
+    scratch: &mut WorkerScratch,
+    candidate: &MutationCandidate,
+) -> Result<CustomMutationSources, RunError> {
+    let temporary = scratch.temporary.path().to_path_buf();
+    let dirty = scratch.ensure_dirty_for(&candidate.workspace, &candidate.source)?;
+    let original = match &dirty.original_copy {
+        Some(existing) => existing.clone(),
+        None => {
+            let copy = temporary.join("original-source").join(&dirty.relative);
+            dirty.original_copy = Some(copy.clone());
+            copy
         }
-        let path = entry.path();
-        let file_type = fs::symlink_metadata(&path)
-            .map_err(|error| run_error(format!("could not inspect {}: {error}", path.display())))?
-            .file_type();
-        let result = if file_type.is_dir() {
-            fs::remove_dir_all(&path)
-        } else {
-            fs::remove_file(&path)
-        };
-        result.map_err(|error| {
-            run_error(format!(
-                "could not remove temporary workspace entry {}: {error}",
-                path.display()
-            ))
-        })?;
-    }
-    Ok(())
+    };
+    write_scratch_file(&temporary, &original, dirty.original.as_bytes())
+        .map_err(|error| run_error(format!("could not write {}: {error}", original.display())))?;
+    let mutant = apply_candidate_mutation(candidate, &dirty.original)?;
+    let changed = dirty.path.clone();
+    write_scratch_file(&temporary, &changed, mutant.as_bytes())
+        .map_err(|error| run_error(format!("could not write {}: {error}", changed.display())))?;
+    Ok(CustomMutationSources { original, changed })
 }
 
 struct MutationPlan {
@@ -4211,6 +5690,8 @@ struct Workspace {
 
 struct TemporaryWorkspace {
     path: Option<PathBuf>,
+    #[cfg(unix)]
+    root_id: Option<(u64, u64)>,
 }
 
 impl TemporaryWorkspace {
@@ -4218,7 +5699,27 @@ impl TemporaryWorkspace {
         for _ in 0..100 {
             let path = temporary_workspace_path();
             match create_private_directory(&path) {
-                Ok(()) => return Ok(Self { path: Some(path) }),
+                Ok(()) => {
+                    #[cfg(unix)]
+                    let root_id = {
+                        use std::os::unix::fs::MetadataExt;
+                        match fs::symlink_metadata(&path) {
+                            Ok(meta) => Some((meta.dev(), meta.ino())),
+                            Err(error) => {
+                                let _ = fs::remove_dir(&path);
+                                return Err(run_error(format!(
+                                    "could not inspect temporary workspace {}: {error}",
+                                    path.display()
+                                )));
+                            }
+                        }
+                    };
+                    return Ok(Self {
+                        path: Some(path),
+                        #[cfg(unix)]
+                        root_id,
+                    });
+                }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(error) => {
                     return Err(run_error(format!(
@@ -4229,6 +5730,14 @@ impl TemporaryWorkspace {
             }
         }
         Err(run_error("could not create a unique temporary workspace"))
+    }
+
+    fn take(&mut self) -> Self {
+        Self {
+            path: self.path.take(),
+            #[cfg(unix)]
+            root_id: self.root_id.take(),
+        }
     }
 
     fn path(&self) -> &Path {
@@ -4243,7 +5752,11 @@ impl TemporaryWorkspace {
             return result;
         }
         let path = self.path().to_path_buf();
-        match fs::remove_dir_all(&path) {
+        #[cfg(unix)]
+        let root_id = self.root_id;
+        #[cfg(not(unix))]
+        let root_id: Option<(u64, u64)> = None;
+        match remove_temporary_directory(&path, root_id) {
             Ok(()) => {
                 self.path.take();
                 result
@@ -4265,9 +5778,40 @@ impl TemporaryWorkspace {
 impl Drop for TemporaryWorkspace {
     fn drop(&mut self) {
         if let Some(path) = &self.path {
-            let _ = fs::remove_dir_all(path);
+            #[cfg(unix)]
+            let root_id = self.root_id;
+            #[cfg(not(unix))]
+            let root_id: Option<(u64, u64)> = None;
+            let _ = remove_temporary_directory(path, root_id);
         }
     }
+}
+
+fn remove_temporary_directory(path: &Path, expected_id: Option<(u64, u64)>) -> io::Result<()> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    if !metadata.file_type().is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "temporary workspace root is no longer a real directory",
+        ));
+    }
+    #[cfg(unix)]
+    if let Some(expected) = expected_id {
+        use std::os::unix::fs::MetadataExt;
+        if (metadata.dev(), metadata.ino()) != expected {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "temporary workspace root identity changed",
+            ));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = expected_id;
+    fs::remove_dir_all(path)
 }
 
 fn temporary_workspace_path() -> PathBuf {
@@ -4543,6 +6087,7 @@ mod tests {
 
         fs::write(deps.join("libsyn-123.rlib"), b"syn-data").expect("write syn");
         fs::write(deps.join("libmutarust-456.rlib"), b"mutarust-data").expect("write mutarust");
+        fs::write(target_debug.join(".cargo-lock"), b"").expect("write lock");
         fs::create_dir(fingerprint.join("syn-123")).expect("syn fingerprint dir");
         fs::create_dir(fingerprint.join("mutarust-456")).expect("mutarust fingerprint dir");
 
@@ -4554,6 +6099,11 @@ mod tests {
         let prefixes = vec!["mutarust".to_string(), "libmutarust".to_string()];
         super::clone_target_profile(&target_debug, &dest_debug, &prefixes)
             .expect("clone profile must succeed");
+
+        let lock_meta =
+            fs::symlink_metadata(dest_debug.join(".cargo-lock")).expect("cargo lock metadata");
+        assert!(lock_meta.file_type().is_file());
+        assert!(!lock_meta.file_type().is_symlink());
 
         let syn_meta = fs::symlink_metadata(dest_debug.join("deps").join("libsyn-123.rlib"))
             .expect("syn symlink metadata");
@@ -4575,19 +6125,20 @@ mod tests {
     }
 
     #[test]
-    fn remove_non_target_entries_keeps_the_cargo_target_directory() {
+    fn scratch_snapshot_keeps_target_and_removes_test_files() {
         let temporary =
             super::TemporaryWorkspace::create().expect("temporary workspace must be created");
         let target = temporary.path().join("target");
         fs::create_dir_all(&target).expect("target directory must be created");
         fs::write(target.join("cache"), b"build artifact")
             .expect("target artifact must be written");
+        let mut snapshot =
+            super::capture_scratch_snapshot(temporary.path()).expect("snapshot must capture");
         fs::write(temporary.path().join("created-by-test"), b"test output")
             .expect("test output must be written");
 
-        super::remove_non_target_entries(temporary.path())
-            .expect("workspace entries must be removed");
-
+        let changed = snapshot.restore(None).expect("snapshot must restore");
+        assert!(changed);
         assert_eq!(
             fs::read(target.join("cache")).expect("target artifact must remain"),
             b"build artifact"

@@ -1,6 +1,6 @@
 use std::io::{self, Write};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -67,13 +67,13 @@ impl ProgressSnapshot {
 /// standard error every 100 milliseconds. Dropping the monitor stops the
 /// thread and clears the line so later output starts on a clean row.
 pub(crate) struct ProgressMonitor {
-    stop: Arc<AtomicBool>,
+    stop: Arc<(Mutex<bool>, Condvar)>,
     handle: Option<JoinHandle<()>>,
 }
 
 impl ProgressMonitor {
     pub(crate) fn start(counters: Arc<ProgressCounters>) -> Self {
-        let stop = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new((Mutex::new(false), Condvar::new()));
         let handle = {
             let stop = Arc::clone(&stop);
             thread::spawn(move || run_ticker(&counters, &stop))
@@ -87,18 +87,29 @@ impl ProgressMonitor {
 
 impl Drop for ProgressMonitor {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
+        let (lock, signal) = &*self.stop;
+        if let Ok(mut stopped) = lock.lock() {
+            *stopped = true;
+            signal.notify_one();
+        }
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
     }
 }
 
-fn run_ticker(counters: &ProgressCounters, stop: &AtomicBool) {
+fn run_ticker(counters: &ProgressCounters, stop: &(Mutex<bool>, Condvar)) {
+    let (lock, signal) = stop;
     let mut stderr = io::stderr();
-    while !stop.load(Ordering::SeqCst) {
-        thread::sleep(TICK_INTERVAL);
-        if stop.load(Ordering::SeqCst) {
+    let Ok(mut stopped) = lock.lock() else {
+        return;
+    };
+    while !*stopped {
+        let Ok((guard, _)) = signal.wait_timeout(stopped, TICK_INTERVAL) else {
+            break;
+        };
+        stopped = guard;
+        if *stopped {
             break;
         }
         let _ = write_progress_line(&mut stderr, counters);
@@ -124,7 +135,10 @@ fn write_progress_line(out: &mut impl Write, counters: &ProgressCounters) -> io:
 
 #[cfg(test)]
 mod tests {
-    use super::{ProgressCounters, write_progress_line};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use super::{ProgressCounters, ProgressMonitor, write_progress_line};
     use crate::execution::MutationState;
 
     #[test]
@@ -143,6 +157,19 @@ mod tests {
         assert_eq!(
             String::from_utf8(output).expect("progress line is UTF-8"),
             "\rProcessed 5 mutant(s) (1 killed, 1 escaped, 1 skipped, 1 not covered, 1 errored)"
+        );
+    }
+
+    #[test]
+    fn progress_monitor_wakes_and_stops_promptly_on_drop() {
+        let counters = Arc::new(ProgressCounters::new());
+        let monitor = ProgressMonitor::start(Arc::clone(&counters));
+        counters.record(MutationState::Killed);
+        let started = Instant::now();
+        drop(monitor);
+        assert!(
+            started.elapsed() < Duration::from_millis(80),
+            "dropping ProgressMonitor must wake the ticker before the next interval"
         );
     }
 }

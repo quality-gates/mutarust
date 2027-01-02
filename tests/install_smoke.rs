@@ -3631,6 +3631,7 @@ fn installed_command_runs_one_cargo_command_per_mutant() {
     let install = install_command(&root);
     let fixture = write_mutation_fixture(&root);
     let source = fixture.join("checked").join("src").join("lib.rs");
+    add_per_mutant_cargo_gate(&source);
     let fake_cargo = root.join("one-cargo-per-mutant");
     let record = root.join("one-cargo-per-mutant-record");
     fs::write(
@@ -3678,6 +3679,68 @@ fn installed_command_runs_one_cargo_command_per_mutant() {
         mutant_commands, 3,
         "clean suite plus two mutants must each run one cargo test: {records}"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn installed_command_compiles_eligible_mutants_once_with_schemata() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = smoke_root();
+    let install = install_command(&root);
+    let fixture = write_mutation_fixture(&root);
+    let source = fixture.join("checked").join("src").join("lib.rs");
+    let source_before = fs::read(&source).expect("source must be readable");
+    let temporary_root = root.join("schemata-temporary");
+    let fake_cargo = root.join("schemata-cargo");
+    let record = root.join("schemata-cargo-record");
+    fs::create_dir(&temporary_root).expect("temporary root must be created");
+    fs::write(
+        &fake_cargo,
+        "#!/bin/sh\nif [ \"$1\" = \"metadata\" ]; then\n  exec \"$MUTARUST_REAL_CARGO\" \"$@\"\nfi\nprintf '%s\n' \"$*\" >> \"$MUTARUST_CARGO_RECORD\"\nexec \"$MUTARUST_REAL_CARGO\" \"$@\"\n",
+    )
+    .expect("recording Cargo command must be written");
+    fs::set_permissions(&fake_cargo, fs::Permissions::from_mode(0o755))
+        .expect("recording Cargo command must be executable");
+
+    let output = Command::new(command_path(&install))
+        .args(["--workers", "2"])
+        .arg(&source)
+        .current_dir(&fixture)
+        .env("CARGO", &fake_cargo)
+        .env("MUTARUST_REAL_CARGO", env!("CARGO"))
+        .env("MUTARUST_CARGO_RECORD", &record)
+        .env("TMPDIR", &temporary_root)
+        .output()
+        .expect("installed mutarust must start");
+
+    assert!(
+        output.status.success(),
+        "schemata run must succeed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).expect("output must be UTF-8");
+    assert!(
+        stdout.contains("Killed: 1") && stdout.contains("Escaped: 1"),
+        "schemata must classify mutants accurately: {stdout}"
+    );
+    assert_eq!(fs::read(&source).unwrap(), source_before);
+    assert!(
+        mutarust_temp_entries(&temporary_root).is_empty(),
+        "schemata run must remove temporary workspaces"
+    );
+    let records = fs::read_to_string(&record).expect("cargo record must be readable");
+    assert_eq!(
+        records.lines().count(),
+        1,
+        "schemata must compile eligible mutants in one Cargo invocation: {records}"
+    );
+}
+
+fn add_per_mutant_cargo_gate(source: &Path) {
+    let original = fs::read_to_string(source).expect("fixture source must be readable");
+    fs::write(source, format!("#![deny(unused_variables)]\n{original}"))
+        .expect("fixture source must accept deny attribute");
 }
 
 /// Locks the three Cargo mutant states for later single-invocation classification.
@@ -4518,6 +4581,7 @@ fn installed_command_tests_one_mutation_per_temporary_workspace() {
     let install = install_command(&root);
     let fixture = write_mutation_fixture(&root);
     let source = fixture.join("checked").join("src").join("lib.rs");
+    add_per_mutant_cargo_gate(&source);
     let fake_cargo = root.join("recording-cargo");
     let record = root.join("mutant-tests");
     fs::write(
@@ -4693,6 +4757,7 @@ fn installed_command_reuses_clean_suite_target_for_first_mutant() {
     let install = install_command(&root);
     let fixture = write_mutation_fixture(&root);
     let source = fixture.join("checked").join("src").join("lib.rs");
+    add_per_mutant_cargo_gate(&source);
     let source_before = fs::read(&source).expect("source must be readable");
     let temporary_root = root.join("clean-reuse-temporary");
     let fake_cargo = root.join("clean-reuse-cargo");
@@ -4766,6 +4831,7 @@ fn installed_command_seeds_each_parallel_worker_from_clean_suite() {
     let install = install_command(&root);
     let fixture = write_mutation_fixture(&root);
     let source = fixture.join("checked").join("src").join("lib.rs");
+    add_per_mutant_cargo_gate(&source);
     let source_before = fs::read(&source).expect("source must be readable");
     let temporary_root = root.join("parallel-seed-temporary");
     let fake_cargo = root.join("parallel-seed-cargo");
