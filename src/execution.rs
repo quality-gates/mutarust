@@ -2321,13 +2321,14 @@ fn run_schemata_fallbacks(
         write_scratch_file(compiled.temporary.path(), &copied, original.as_bytes()).map_err(
             |error| run_error(format!("could not restore {}: {error}", copied.display())),
         )?;
+        if let Ok(meta) = fs::metadata(path) {
+            let _ = fs::set_permissions(&copied, meta.permissions());
+        }
     }
     let snapshot = capture_scratch_snapshot(compiled.temporary.path())?;
     let warm = WarmBuilds::default();
     let scratch = WorkerScratch {
-        temporary: TemporaryWorkspace {
-            path: compiled.temporary.path.take(),
-        },
+        temporary: compiled.temporary.take(),
         workspace_root: compiled.workspace.root.clone(),
         layout_root: compiled.workspace.layout_root.clone(),
         copied_workspace: compiled.copied_workspace.clone(),
@@ -4191,7 +4192,7 @@ fn run_cargo_command(
 ) -> Result<CargoCommandOutcome, RunError> {
     let manifest = copied_path(workspace, temporary, &workspace.manifest)?;
     let diagnostic_path = temporary.join("cargo-stderr");
-    let diagnostics = fs::File::create(&diagnostic_path).map_err(|error| {
+    let diagnostics = create_scratch_file(temporary, &diagnostic_path).map_err(|error| {
         run_error(format!(
             "could not create Cargo diagnostic output {}: {error}",
             diagnostic_path.display()
@@ -5683,6 +5684,8 @@ struct Workspace {
 
 struct TemporaryWorkspace {
     path: Option<PathBuf>,
+    #[cfg(unix)]
+    root_id: Option<(u64, u64)>,
 }
 
 impl TemporaryWorkspace {
@@ -5690,7 +5693,20 @@ impl TemporaryWorkspace {
         for _ in 0..100 {
             let path = temporary_workspace_path();
             match create_private_directory(&path) {
-                Ok(()) => return Ok(Self { path: Some(path) }),
+                Ok(()) => {
+                    #[cfg(unix)]
+                    let root_id = {
+                        use std::os::unix::fs::MetadataExt;
+                        fs::symlink_metadata(&path)
+                            .ok()
+                            .map(|meta| (meta.dev(), meta.ino()))
+                    };
+                    return Ok(Self {
+                        path: Some(path),
+                        #[cfg(unix)]
+                        root_id,
+                    });
+                }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(error) => {
                     return Err(run_error(format!(
@@ -5701,6 +5717,14 @@ impl TemporaryWorkspace {
             }
         }
         Err(run_error("could not create a unique temporary workspace"))
+    }
+
+    fn take(&mut self) -> Self {
+        Self {
+            path: self.path.take(),
+            #[cfg(unix)]
+            root_id: self.root_id.take(),
+        }
     }
 
     fn path(&self) -> &Path {
@@ -5715,7 +5739,11 @@ impl TemporaryWorkspace {
             return result;
         }
         let path = self.path().to_path_buf();
-        match fs::remove_dir_all(&path) {
+        #[cfg(unix)]
+        let root_id = self.root_id;
+        #[cfg(not(unix))]
+        let root_id: Option<(u64, u64)> = None;
+        match remove_temporary_directory(&path, root_id) {
             Ok(()) => {
                 self.path.take();
                 result
@@ -5737,9 +5765,40 @@ impl TemporaryWorkspace {
 impl Drop for TemporaryWorkspace {
     fn drop(&mut self) {
         if let Some(path) = &self.path {
-            let _ = fs::remove_dir_all(path);
+            #[cfg(unix)]
+            let root_id = self.root_id;
+            #[cfg(not(unix))]
+            let root_id: Option<(u64, u64)> = None;
+            let _ = remove_temporary_directory(path, root_id);
         }
     }
+}
+
+fn remove_temporary_directory(path: &Path, expected_id: Option<(u64, u64)>) -> io::Result<()> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    if !metadata.file_type().is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "temporary workspace root is no longer a real directory",
+        ));
+    }
+    #[cfg(unix)]
+    if let Some(expected) = expected_id {
+        use std::os::unix::fs::MetadataExt;
+        if (metadata.dev(), metadata.ino()) != expected {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "temporary workspace root identity changed",
+            ));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = expected_id;
+    fs::remove_dir_all(path)
 }
 
 fn temporary_workspace_path() -> PathBuf {

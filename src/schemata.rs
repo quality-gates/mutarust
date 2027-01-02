@@ -152,6 +152,19 @@ impl<'a> NodeCollector<'a> {
         }
     }
 
+    fn block_expr_tree(&mut self, expr: &syn::Expr) {
+        struct SubtreeBlocker<'a, 'b> {
+            collector: &'a mut NodeCollector<'b>,
+        }
+        impl<'ast> Visit<'ast> for SubtreeBlocker<'_, '_> {
+            fn visit_expr(&mut self, expr: &'ast syn::Expr) {
+                self.collector.block_place(expr.span());
+                visit::visit_expr(self, expr);
+            }
+        }
+        SubtreeBlocker { collector: self }.visit_expr(expr);
+    }
+
     fn push(&mut self, span: Span, kind: NodeKind) {
         let Some(range) = span_range(self.source, span) else {
             return;
@@ -241,9 +254,9 @@ impl NodeCollector<'_> {
         match expression {
             syn::Expr::Assign(assign) => self.block_place(assign.left.span()),
             syn::Expr::Binary(binary) => self.record_binary_operands(binary),
-            syn::Expr::Index(index) => self.block_place(index.index.span()),
+            syn::Expr::Index(index) => self.block_expr_tree(&index.index),
             syn::Expr::Unary(unary) if is_literal_expr(&unary.expr) => {
-                self.block_place(unary.expr.span());
+                self.block_expr_tree(&unary.expr);
             }
             syn::Expr::Reference(reference) => self.block_place(reference.expr.span()),
             syn::Expr::MethodCall(call) => self.block_place(call.receiver.span()),
@@ -257,11 +270,11 @@ impl NodeCollector<'_> {
             self.block_place(binary.left.span());
         }
         if is_const_checked_rhs_op(&binary.op) {
-            self.block_place(binary.right.span());
+            self.block_expr_tree(&binary.right);
         }
         if is_literal_expr(&binary.left) && is_literal_expr(&binary.right) {
-            self.block_place(binary.left.span());
-            self.block_place(binary.right.span());
+            self.block_expr_tree(&binary.left);
+            self.block_expr_tree(&binary.right);
         }
         if !is_assignment_op(&binary.op) {
             if matches!(binary.left.as_ref(), syn::Expr::Binary(_)) {
@@ -835,7 +848,11 @@ fn has_doc_attribute(source: &str) -> bool {
     let mut rest = source;
     while let Some(index) = rest.find('#') {
         let after = &rest[index + 1..];
-        let trimmed = after.strip_prefix('!').unwrap_or(after).trim_start();
+        let after_hash = after.trim_start();
+        let trimmed = after_hash
+            .strip_prefix('!')
+            .unwrap_or(after_hash)
+            .trim_start();
         if let Some(inside) = trimmed.strip_prefix('[') {
             if let Some(after_doc) = inside.trim_start().strip_prefix("doc") {
                 if after_doc
@@ -895,6 +912,9 @@ mod tests {
         assert!(source_has_doctests(
             "#[ doc = include_str!(\"../README.md\")]\npub fn f() {}\n"
         ));
+        assert!(source_has_doctests(
+            "# ![ doc = include_str!(\"../README.md\") ]\npub fn f() {}\n"
+        ));
         assert!(source_has_deny_lints("#![deny (unused_variables)]\n"));
         assert!(source_has_deny_lints("#[forbid(unsafe_code)]\n"));
         assert!(!source_has_deny_lints("fn deny_access() {}\n"));
@@ -902,7 +922,7 @@ mod tests {
 
     #[test]
     fn division_by_literal_attaches_to_binary_expression_to_preserve_compile_errors() {
-        let source = "pub fn div(x: i32) -> i32 {\n    x / 1\n}\n";
+        let source = "pub fn div(x: i32) -> i32 {\n    x / (1)\n}\n";
         let one = source.find('1').expect("literal 1");
         let edits = vec![SourceEdit {
             id: 0,
@@ -912,8 +932,8 @@ mod tests {
         let rewritten = rewrite_source(source, &edits);
         assert_eq!(rewritten.included, vec![0]);
         assert!(
-            rewritten.text.contains("0 => { x / 0 }"),
-            "divisor mutation must keep x / 0 visible to rustc lints: {}",
+            rewritten.text.contains("0 => { x / (0) }"),
+            "parenthesized divisor mutation must keep x / (0) visible to rustc lints: {}",
             rewritten.text
         );
     }
