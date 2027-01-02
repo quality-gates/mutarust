@@ -3053,25 +3053,148 @@ fn wait_for_process(
     child: &mut ProcessChild,
     timeout: Duration,
 ) -> Result<ProcessOutcome, RunError> {
+    if let Some(status) = child.try_wait()? {
+        return Ok(ProcessOutcome::Exited(status));
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(outcome) = wait_for_process_pidfd(child, timeout)? {
+        return Ok(outcome);
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(outcome) = wait_for_process_kqueue(child, timeout)? {
+        return Ok(outcome);
+    }
+    wait_for_process_poll(child, timeout)
+}
+
+fn wait_for_process_poll(
+    child: &mut ProcessChild,
+    timeout: Duration,
+) -> Result<ProcessOutcome, RunError> {
     let started = Instant::now();
     let mut interval = Duration::from_millis(1);
     let max_interval = Duration::from_millis(5);
     loop {
-        if let Some(status) = child.try_wait()? {
-            return Ok(ProcessOutcome::Exited(status));
+        if let Some(outcome) = check_wait_state(child, started, timeout)? {
+            return Ok(outcome);
         }
-        if mutation_run_was_interrupted() {
-            child.stop_and_reap()?;
-            return Err(run_error("mutation run interrupted"));
-        }
-        let elapsed = started.elapsed();
-        if elapsed >= timeout {
-            child.stop_and_reap()?;
-            return Ok(ProcessOutcome::TimedOut);
-        }
-        let remaining = timeout - elapsed;
+        let remaining = timeout.saturating_sub(started.elapsed());
         thread::sleep(interval.min(remaining));
         interval = (interval * 2).min(max_interval);
+    }
+}
+
+fn check_wait_state(
+    child: &mut ProcessChild,
+    started: Instant,
+    timeout: Duration,
+) -> Result<Option<ProcessOutcome>, RunError> {
+    if let Some(status) = child.try_wait()? {
+        return Ok(Some(ProcessOutcome::Exited(status)));
+    }
+    if mutation_run_was_interrupted() {
+        child.stop_and_reap()?;
+        return Err(run_error("mutation run interrupted"));
+    }
+    if started.elapsed() >= timeout {
+        child.stop_and_reap()?;
+        return Ok(Some(ProcessOutcome::TimedOut));
+    }
+    Ok(None)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct OwnedRawFd(libc::c_int);
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl Drop for OwnedRawFd {
+    fn drop(&mut self) {
+        unsafe {
+            libc::close(self.0);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn wait_for_process_pidfd(
+    child: &mut ProcessChild,
+    timeout: Duration,
+) -> Result<Option<ProcessOutcome>, RunError> {
+    let Ok(pid) = libc::pid_t::try_from(child.process.id()) else {
+        return Ok(None);
+    };
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0u32) as libc::c_int };
+    if fd < 0 {
+        return Ok(None);
+    }
+    let fd = OwnedRawFd(fd);
+    let started = Instant::now();
+    let max_slice = Duration::from_millis(50);
+    loop {
+        if let Some(outcome) = check_wait_state(child, started, timeout)? {
+            return Ok(Some(outcome));
+        }
+        let slice = timeout.saturating_sub(started.elapsed()).min(max_slice);
+        let timeout_ms = slice.as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
+        let mut pollfd = libc::pollfd {
+            fd: fd.0,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ready = unsafe { libc::poll(&mut pollfd, 1, timeout_ms) };
+        if ready < 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+            return Ok(None);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn wait_for_process_kqueue(
+    child: &mut ProcessChild,
+    timeout: Duration,
+) -> Result<Option<ProcessOutcome>, RunError> {
+    let kq = unsafe { libc::kqueue() };
+    if kq < 0 {
+        return Ok(None);
+    }
+    let kq = OwnedRawFd(kq);
+    let change = libc::kevent {
+        ident: child.process.id() as usize,
+        filter: libc::EVFILT_PROC,
+        flags: libc::EV_ADD | libc::EV_ONESHOT,
+        fflags: libc::NOTE_EXIT,
+        data: 0,
+        udata: std::ptr::null_mut(),
+    };
+    let registered = unsafe {
+        libc::kevent(kq.0, &change, 1, std::ptr::null_mut(), 0, std::ptr::null())
+    };
+    if registered < 0 {
+        return Ok(None);
+    }
+    let started = Instant::now();
+    let max_slice = Duration::from_millis(50);
+    loop {
+        if let Some(outcome) = check_wait_state(child, started, timeout)? {
+            return Ok(Some(outcome));
+        }
+        let slice = timeout.saturating_sub(started.elapsed()).min(max_slice);
+        let spec = libc::timespec {
+            tv_sec: slice.as_secs() as libc::time_t,
+            tv_nsec: slice.subsec_nanos() as libc::c_long,
+        };
+        let mut event = libc::kevent {
+            ident: 0,
+            filter: 0,
+            flags: 0,
+            fflags: 0,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        };
+        let ready = unsafe { libc::kevent(kq.0, std::ptr::null(), 0, &mut event, 1, &spec) };
+        if ready < 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+            return Ok(None);
+        }
     }
 }
 
