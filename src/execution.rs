@@ -24,6 +24,7 @@ use crate::evidence::{MutationEvidence, StableMutantId, mutation_evidence_intern
 use crate::filter::{SourceFilter, SourceFilters};
 use crate::git::ChangedLines;
 use crate::progress::{ProgressCounters, ProgressMonitor};
+use crate::workspace_snapshot::WorkspaceSnapshot;
 use crate::{Mutation, Mutator, Registry, SourceError, find_rust_sources};
 
 static NEXT_TEMPORARY_WORKSPACE: AtomicU64 = AtomicU64::new(0);
@@ -1387,6 +1388,7 @@ fn test_clean_layout(
         .ok_or_else(|| run_error("clean suite needs at least one workspace"))?;
     let temporary = TemporaryWorkspace::create()?;
     let copied_workspace = copy_workspace(workspace, temporary.path())?;
+    let snapshot = capture_scratch_snapshot(temporary.path())?;
     let mut longest = Duration::ZERO;
     for package in workspaces {
         stop_if_interrupted()?;
@@ -1426,8 +1428,9 @@ fn test_clean_layout(
         copied_workspace,
         dirty: None,
         crate_prefixes,
+        snapshot,
     };
-    scratch.reset_for_next_mutant(workspace)?;
+    scratch.reset_after_mutant()?;
     Ok((longest, scratch))
 }
 
@@ -2533,14 +2536,14 @@ fn test_candidate_state(
     if candidate.test_selection == CandidateTestSelection::NotCovered {
         return Ok((MutationState::NotCovered, None));
     }
-    if reuses_worker_scratch(execution, controls) {
+    if reuses_worker_scratch(controls) {
         return test_candidate_with_scratch(candidate, timeout, execution, scratch, warm);
     }
     test_candidate_in_fresh_workspace(candidate, timeout, execution, controls)
 }
 
-fn reuses_worker_scratch(execution: &TestExecution, controls: &ExecutionControls) -> bool {
-    execution.uses_cargo() && !controls.no_exec && !controls.keep_temporary
+fn reuses_worker_scratch(controls: &ExecutionControls) -> bool {
+    !controls.no_exec && !controls.keep_temporary
 }
 
 fn test_candidate_in_fresh_workspace(
@@ -2588,21 +2591,41 @@ fn test_candidate_with_scratch(
     scratch: &mut Option<WorkerScratch>,
     warm: &WarmBuilds,
 ) -> Result<(MutationState, Option<String>), RunError> {
+    if !execution.uses_cargo() && candidate.mutation.requires_compile_validation() {
+        return Ok((
+            MutationState::Skipped,
+            Some("mutant needs Cargo type validation before a custom command".to_owned()),
+        ));
+    }
     let area = prepare_worker_scratch(scratch, &candidate.workspace, warm)?;
-    // Reuse the in-memory original when the same source is mutated again so the
-    // hot path does not restore and re-read the file between mutants.
-    area.write_mutant(candidate)?;
-    let temporary = area.temporary.path().to_path_buf();
-    let copied_workspace = area.copied_workspace.clone();
-    let result = run_mutant_cargo_tests(
-        &temporary,
-        &copied_workspace,
-        &candidate.workspace,
-        &candidate.test_selection,
-        timeout,
-        execution,
-    );
-    match area.reset_for_next_mutant(&candidate.workspace) {
+    let result = match &execution.command {
+        TestCommand::Cargo => {
+            area.write_mutant(candidate)?;
+            let temporary = area.temporary.path().to_path_buf();
+            let copied_workspace = area.copied_workspace.clone();
+            run_mutant_cargo_tests(
+                &temporary,
+                &copied_workspace,
+                &candidate.workspace,
+                &candidate.test_selection,
+                timeout,
+                execution,
+            )
+        }
+        TestCommand::Custom(command) => {
+            let sources = area.write_custom_mutant(candidate)?;
+            let copied_workspace = area.copied_workspace.clone();
+            run_custom_command(
+                command,
+                &copied_workspace,
+                &candidate.workspace,
+                &sources,
+                execution,
+                timeout,
+            )
+        }
+    };
+    match area.reset_after_mutant() {
         Ok(()) => result,
         Err(reset) => match result {
             Ok(_) => Err(reset),
@@ -3166,9 +3189,8 @@ fn wait_for_process_kqueue(
         data: 0,
         udata: std::ptr::null_mut(),
     };
-    let registered = unsafe {
-        libc::kevent(kq.0, &change, 1, std::ptr::null_mut(), 0, std::ptr::null())
-    };
+    let registered =
+        unsafe { libc::kevent(kq.0, &change, 1, std::ptr::null_mut(), 0, std::ptr::null()) };
     if registered < 0 {
         return Ok(None);
     }
@@ -3616,7 +3638,7 @@ fn remap_path_prefix_in_tree(
     }
     let from = path_remap_bytes(from_prefix);
     let to = path_remap_bytes(to_prefix);
-    remap_path_prefix_in_entry(root, &from, &to)
+    remap_path_prefix_in_entry(root, root, &from, &to, false)
 }
 
 fn path_remap_bytes(path: &Path) -> Vec<u8> {
@@ -3635,26 +3657,51 @@ fn path_to_bytes(path: &Path) -> Vec<u8> {
     path.to_string_lossy().into_owned().into_bytes()
 }
 
-fn remap_path_prefix_in_entry(path: &Path, from: &[u8], to: &[u8]) -> Result<(), RunError> {
+fn remap_path_prefix_in_entry(
+    root: &Path,
+    path: &Path,
+    from: &[u8],
+    to: &[u8],
+    in_target: bool,
+) -> Result<(), RunError> {
     let metadata = fs::symlink_metadata(path)
         .map_err(|error| run_error(format!("could not inspect {}: {error}", path.display())))?;
     if metadata.file_type().is_symlink() {
         return Ok(());
     }
     if metadata.is_dir() {
-        for entry in fs::read_dir(path)
-            .map_err(|error| run_error(format!("could not read {}: {error}", path.display())))?
-        {
-            stop_if_interrupted()?;
-            let entry = entry
-                .map_err(|error| run_error(format!("could not read workspace entry: {error}")))?;
-            remap_path_prefix_in_entry(&entry.path(), from, to)?;
-        }
+        return remap_directory_entries(root, path, from, to, in_target);
+    }
+    if !metadata.is_file() || (in_target && !should_remap_target_file(path)) {
         return Ok(());
     }
-    if !metadata.is_file() {
+    remap_file_prefix(path, from, to)
+}
+
+fn remap_directory_entries(
+    root: &Path,
+    path: &Path,
+    from: &[u8],
+    to: &[u8],
+    in_target: bool,
+) -> Result<(), RunError> {
+    let is_target =
+        in_target || (path.parent() == Some(root) && path.file_name() == Some("target".as_ref()));
+    if in_target && should_skip_target_remap_dir(path) {
         return Ok(());
     }
+    for entry in fs::read_dir(path)
+        .map_err(|error| run_error(format!("could not read {}: {error}", path.display())))?
+    {
+        stop_if_interrupted()?;
+        let entry =
+            entry.map_err(|error| run_error(format!("could not read workspace entry: {error}")))?;
+        remap_path_prefix_in_entry(root, &entry.path(), from, to, is_target)?;
+    }
+    Ok(())
+}
+
+fn remap_file_prefix(path: &Path, from: &[u8], to: &[u8]) -> Result<(), RunError> {
     let data = fs::read(path)
         .map_err(|error| run_error(format!("could not read {}: {error}", path.display())))?;
     let Some(updated) = replace_bytes(&data, from, to) else {
@@ -3664,22 +3711,58 @@ fn remap_path_prefix_in_entry(path: &Path, from: &[u8], to: &[u8]) -> Result<(),
         .map_err(|error| run_error(format!("could not write {}: {error}", path.display())))
 }
 
+fn should_skip_target_remap_dir(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name == "incremental")
+}
+
+fn should_remap_target_file(path: &Path) -> bool {
+    if path.extension().and_then(|ext| ext.to_str()) == Some("d") {
+        return true;
+    }
+    path.ancestors().any(|ancestor| {
+        ancestor
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name == ".fingerprint" || name == "build")
+    })
+}
+
 fn replace_bytes(input: &[u8], from: &[u8], to: &[u8]) -> Option<Vec<u8>> {
-    if from.is_empty() || !input.windows(from.len()).any(|window| window == from) {
+    let &first = from.first()?;
+    let mut index = find_subslice(input, first, from)?;
+    let mut output = Vec::with_capacity(input.len());
+    let mut cursor = 0;
+    loop {
+        output.extend_from_slice(&input[cursor..index]);
+        output.extend_from_slice(to);
+        cursor = index + from.len();
+        let Some(next) = find_subslice(&input[cursor..], first, from) else {
+            output.extend_from_slice(&input[cursor..]);
+            return Some(output);
+        };
+        index = cursor + next;
+    }
+}
+
+fn find_subslice(haystack: &[u8], first: u8, needle: &[u8]) -> Option<usize> {
+    if haystack.len() < needle.len() {
         return None;
     }
-    let mut output = Vec::with_capacity(input.len());
-    let mut rest = input;
-    while let Some((first, tail)) = rest.split_first() {
-        if rest.starts_with(from) {
-            output.extend_from_slice(to);
-            rest = &rest[from.len()..];
-            continue;
+    let last_start = haystack.len() - needle.len();
+    let mut offset = 0;
+    while offset <= last_start {
+        let rel = haystack[offset..=last_start]
+            .iter()
+            .position(|&byte| byte == first)?;
+        let candidate = offset + rel;
+        if haystack[candidate..candidate + needle.len()] == *needle {
+            return Some(candidate);
         }
-        output.push(*first);
-        rest = tail;
+        offset = candidate + 1;
     }
-    Some(output)
+    None
 }
 
 fn clone_tree_with_shared_dependencies(
@@ -3754,7 +3837,17 @@ fn clone_target_directory(
             continue;
         }
         if file_type.is_file() || file_type.is_symlink() {
-            link_or_copy(&from, &to)?;
+            if entry.file_name() == ".cargo-lock" {
+                fs::copy(&from, &to).map_err(|error| {
+                    run_error(format!(
+                        "could not copy {} to {}: {error}",
+                        from.display(),
+                        to.display()
+                    ))
+                })?;
+            } else {
+                link_or_copy(&from, &to)?;
+            }
         }
     }
     Ok(())
@@ -3783,7 +3876,7 @@ fn clone_target_profile(
             clone_profile_subdirectory(&from, &to, &name, crate_prefixes)?;
             continue;
         }
-        if is_crate_target_entry(&name, crate_prefixes) {
+        if name == ".cargo-lock" || is_crate_target_entry(&name, crate_prefixes) {
             fs::copy(&from, &to).map_err(|error| {
                 run_error(format!(
                     "could not copy {} to {}: {error}",
@@ -3844,7 +3937,7 @@ fn clone_deps_directory(
         let from = entry.path();
         let to = destination.join(entry.file_name());
         let name = entry.file_name().to_string_lossy().into_owned();
-        if is_crate_target_entry(&name, crate_prefixes) {
+        if name == ".cargo-lock" || is_crate_target_entry(&name, crate_prefixes) {
             fs::copy(&from, &to).map_err(|error| {
                 run_error(format!(
                     "could not copy {} to {}: {error}",
@@ -4152,17 +4245,32 @@ struct WorkerScratch {
     copied_workspace: PathBuf,
     dirty: Option<DirtySource>,
     crate_prefixes: Vec<String>,
+    snapshot: WorkspaceSnapshot,
 }
 
 struct DirtySource {
     path: PathBuf,
+    relative: PathBuf,
     original: String,
+    original_copy: Option<PathBuf>,
+}
+
+const SCRATCH_SKIP_TOP: &[&str] = &[
+    "target",
+    "original-source",
+    "cargo-stderr",
+    "cargo-messages",
+];
+
+fn capture_scratch_snapshot(root: &Path) -> Result<WorkspaceSnapshot, RunError> {
+    WorkspaceSnapshot::capture(root, SCRATCH_SKIP_TOP).map_err(run_error)
 }
 
 impl WorkerScratch {
     fn create(workspace: &Workspace) -> Result<Self, RunError> {
         let temporary = TemporaryWorkspace::create()?;
         let copied_workspace = copy_workspace(workspace, temporary.path())?;
+        let snapshot = capture_scratch_snapshot(temporary.path())?;
         Ok(Self {
             temporary,
             workspace_root: workspace.root.clone(),
@@ -4170,6 +4278,7 @@ impl WorkerScratch {
             copied_workspace,
             dirty: None,
             crate_prefixes: workspace.crate_prefixes.clone(),
+            snapshot,
         })
     }
 
@@ -4185,6 +4294,7 @@ impl WorkerScratch {
         // Manifests, Cargo config, and target fingerprints embed absolute paths
         // from the clean-suite template. Point them at this private copy.
         remap_path_prefix_in_tree(temporary.path(), template_root, temporary.path())?;
+        let snapshot = capture_scratch_snapshot(temporary.path())?;
         let copied_workspace = temporary.path().join(workspace_relative);
         Ok(Self {
             temporary,
@@ -4193,20 +4303,14 @@ impl WorkerScratch {
             copied_workspace,
             dirty: None,
             crate_prefixes: crate_prefixes.to_vec(),
+            snapshot,
         })
     }
 
-    /// Restores workspace files before the next mutant runs.
-    ///
-    /// The temporary target directory stays in place so Cargo can reuse its
-    /// build artifacts. Other temporary entries are copied again from the
-    /// original workspace so test side effects do not reach the next mutant.
-    fn reset_for_next_mutant(&mut self, workspace: &Workspace) -> Result<(), RunError> {
-        let temporary = self.temporary.path().to_path_buf();
-        remove_non_target_entries(&temporary)?;
-        self.copied_workspace = copy_workspace(workspace, &temporary)?;
-        self.dirty = None;
-        Ok(())
+    /// Restores any workspace files created, changed, or deleted by a test run.
+    fn reset_after_mutant(&mut self) -> Result<(), RunError> {
+        let skip = self.dirty.as_ref().map(|dirty| dirty.relative.as_path());
+        self.snapshot.restore(skip).map_err(run_error)
     }
 
     fn restore_dirty(&mut self) -> Result<(), RunError> {
@@ -4221,42 +4325,77 @@ impl WorkerScratch {
         })
     }
 
-    /// Writes one mutant into the scratch without a full restore/re-read cycle.
-    ///
-    /// When the previous mutant used the same source path, the original text is
-    /// already held in memory. The new mutant is built from that text and written
-    /// over the previous mutant bytes. A different source restores the prior file
-    /// first so isolation still holds across paths.
-    fn write_mutant(&mut self, candidate: &MutationCandidate) -> Result<(), RunError> {
-        let path = copied_path(
-            &candidate.workspace,
-            self.temporary.path(),
-            &candidate.source,
-        )?;
-        let reuse = self
-            .dirty
-            .as_ref()
-            .filter(|dirty| dirty.path == path)
-            .map(|dirty| dirty.original.clone());
-        let original = if let Some(original) = reuse {
-            original
-        } else {
+    fn ensure_dirty_for(
+        &mut self,
+        workspace: &Workspace,
+        source: &Path,
+    ) -> Result<&mut DirtySource, RunError> {
+        let path = copied_path(workspace, self.temporary.path(), source)?;
+        let reuse = self.dirty.as_ref().is_some_and(|dirty| dirty.path == path);
+        if !reuse {
             self.restore_dirty()?;
+            let relative = path
+                .strip_prefix(self.temporary.path())
+                .map_err(|_| {
+                    run_error(format!(
+                        "could not prepare scratch source {}",
+                        path.display()
+                    ))
+                })?
+                .to_path_buf();
             let original = fs::read_to_string(&path).map_err(|error| {
                 run_error(format!("could not read {}: {error}", path.display()))
             })?;
             self.dirty = Some(DirtySource {
-                path: path.clone(),
-                original: original.clone(),
+                path,
+                relative,
+                original,
+                original_copy: None,
             });
-            original
+        }
+        Ok(self.dirty.as_mut().expect("dirty source must be populated"))
+    }
+
+    /// Writes one mutant into the scratch without a full restore/re-read cycle.
+    fn write_mutant(&mut self, candidate: &MutationCandidate) -> Result<(), RunError> {
+        let dirty = self.ensure_dirty_for(&candidate.workspace, &candidate.source)?;
+        let mutant = apply_candidate_mutation(candidate, &dirty.original)?;
+        fs::write(&dirty.path, mutant).map_err(|error| {
+            run_error(format!("could not write {}: {error}", dirty.path.display()))
+        })
+    }
+
+    fn write_custom_mutant(
+        &mut self,
+        candidate: &MutationCandidate,
+    ) -> Result<CustomMutationSources, RunError> {
+        let temporary = self.temporary.path().to_path_buf();
+        let dirty = self.ensure_dirty_for(&candidate.workspace, &candidate.source)?;
+        let original = match &dirty.original_copy {
+            Some(existing) if existing.is_file() => existing.clone(),
+            _ => {
+                let copy = temporary.join("original-source").join(&dirty.relative);
+                let parent = copy.parent().expect("original source must have a parent");
+                fs::create_dir_all(parent).map_err(|error| {
+                    run_error(format!("could not create {}: {error}", parent.display()))
+                })?;
+                fs::write(&copy, dirty.original.as_bytes()).map_err(|error| {
+                    run_error(format!("could not write {}: {error}", copy.display()))
+                })?;
+                dirty.original_copy = Some(copy.clone());
+                copy
+            }
         };
-        let mutant = apply_candidate_mutation(candidate, &original)?;
-        fs::write(&path, mutant)
-            .map_err(|error| run_error(format!("could not write {}: {error}", path.display())))
+        let mutant = apply_candidate_mutation(candidate, &dirty.original)?;
+        let changed = dirty.path.clone();
+        fs::write(&changed, mutant).map_err(|error| {
+            run_error(format!("could not write {}: {error}", changed.display()))
+        })?;
+        Ok(CustomMutationSources { original, changed })
     }
 }
 
+#[cfg(test)]
 fn remove_non_target_entries(temporary: &Path) -> Result<(), RunError> {
     for entry in fs::read_dir(temporary)
         .map_err(|error| run_error(format!("could not read {}: {error}", temporary.display())))?
@@ -4666,6 +4805,7 @@ mod tests {
 
         fs::write(deps.join("libsyn-123.rlib"), b"syn-data").expect("write syn");
         fs::write(deps.join("libmutarust-456.rlib"), b"mutarust-data").expect("write mutarust");
+        fs::write(target_debug.join(".cargo-lock"), b"").expect("write lock");
         fs::create_dir(fingerprint.join("syn-123")).expect("syn fingerprint dir");
         fs::create_dir(fingerprint.join("mutarust-456")).expect("mutarust fingerprint dir");
 
@@ -4677,6 +4817,11 @@ mod tests {
         let prefixes = vec!["mutarust".to_string(), "libmutarust".to_string()];
         super::clone_target_profile(&target_debug, &dest_debug, &prefixes)
             .expect("clone profile must succeed");
+
+        let lock_meta =
+            fs::symlink_metadata(dest_debug.join(".cargo-lock")).expect("cargo lock metadata");
+        assert!(lock_meta.file_type().is_file());
+        assert!(!lock_meta.file_type().is_symlink());
 
         let syn_meta = fs::symlink_metadata(dest_debug.join("deps").join("libsyn-123.rlib"))
             .expect("syn symlink metadata");

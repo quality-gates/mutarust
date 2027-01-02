@@ -36,6 +36,7 @@ mod report;
 mod return_value;
 mod suppression;
 mod value;
+mod workspace_snapshot;
 
 pub use baseline::Baseline;
 pub use blacklist::{Blacklist, MutationChecksum};
