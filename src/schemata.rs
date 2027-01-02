@@ -241,6 +241,10 @@ impl NodeCollector<'_> {
         match expression {
             syn::Expr::Assign(assign) => self.block_place(assign.left.span()),
             syn::Expr::Binary(binary) => self.record_binary_operands(binary),
+            syn::Expr::Index(index) => self.block_place(index.index.span()),
+            syn::Expr::Unary(unary) if is_literal_expr(&unary.expr) => {
+                self.block_place(unary.expr.span());
+            }
             syn::Expr::Reference(reference) => self.block_place(reference.expr.span()),
             syn::Expr::MethodCall(call) => self.block_place(call.receiver.span()),
             syn::Expr::Field(field) => self.block_place(field.base.span()),
@@ -251,14 +255,45 @@ impl NodeCollector<'_> {
     fn record_binary_operands(&mut self, binary: &syn::ExprBinary) {
         if is_assignment_op(&binary.op) {
             self.block_place(binary.left.span());
-            return;
         }
-        if matches!(binary.left.as_ref(), syn::Expr::Binary(_)) {
-            self.block_place(binary.left.span());
-        }
-        if matches!(binary.right.as_ref(), syn::Expr::Binary(_)) {
+        if is_const_checked_rhs_op(&binary.op) {
             self.block_place(binary.right.span());
         }
+        if is_literal_expr(&binary.left) && is_literal_expr(&binary.right) {
+            self.block_place(binary.left.span());
+            self.block_place(binary.right.span());
+        }
+        if !is_assignment_op(&binary.op) {
+            if matches!(binary.left.as_ref(), syn::Expr::Binary(_)) {
+                self.block_place(binary.left.span());
+            }
+            if matches!(binary.right.as_ref(), syn::Expr::Binary(_)) {
+                self.block_place(binary.right.span());
+            }
+        }
+    }
+}
+
+fn is_const_checked_rhs_op(op: &syn::BinOp) -> bool {
+    matches!(
+        op,
+        syn::BinOp::Div(_)
+            | syn::BinOp::Rem(_)
+            | syn::BinOp::Shl(_)
+            | syn::BinOp::Shr(_)
+            | syn::BinOp::DivAssign(_)
+            | syn::BinOp::RemAssign(_)
+            | syn::BinOp::ShlAssign(_)
+            | syn::BinOp::ShrAssign(_)
+    )
+}
+
+fn is_literal_expr(expr: &syn::Expr) -> bool {
+    match expr {
+        syn::Expr::Lit(_) => true,
+        syn::Expr::Unary(unary) => is_literal_expr(&unary.expr),
+        syn::Expr::Paren(paren) => is_literal_expr(&paren.expr),
+        _ => false,
     }
 }
 
@@ -790,14 +825,31 @@ fn source_clears_env(source: &str) -> bool {
 }
 
 pub(crate) fn source_has_doctests(source: &str) -> bool {
-    if source.contains("/**")
-        || source.contains("/*!")
-        || source.contains("#[doc")
-        || source.contains("#![doc")
-    {
+    if source.contains("/**") || source.contains("/*!") || has_doc_attribute(source) {
         return true;
     }
     source.lines().any(line_has_doctest_code)
+}
+
+fn has_doc_attribute(source: &str) -> bool {
+    let mut rest = source;
+    while let Some(index) = rest.find('#') {
+        let after = &rest[index + 1..];
+        let trimmed = after.strip_prefix('!').unwrap_or(after).trim_start();
+        if let Some(inside) = trimmed.strip_prefix('[') {
+            if let Some(after_doc) = inside.trim_start().strip_prefix("doc") {
+                if after_doc
+                    .chars()
+                    .next()
+                    .is_some_and(|ch| ch.is_whitespace() || ch == '=' || ch == '(')
+                {
+                    return true;
+                }
+            }
+        }
+        rest = after;
+    }
+    false
 }
 
 fn line_has_doctest_code(line: &str) -> bool {
@@ -840,9 +892,30 @@ mod tests {
         assert!(source_has_doctests(
             "#![doc = include_str!(\"../README.md\")]\npub fn f() {}\n"
         ));
+        assert!(source_has_doctests(
+            "#[ doc = include_str!(\"../README.md\")]\npub fn f() {}\n"
+        ));
         assert!(source_has_deny_lints("#![deny (unused_variables)]\n"));
         assert!(source_has_deny_lints("#[forbid(unsafe_code)]\n"));
         assert!(!source_has_deny_lints("fn deny_access() {}\n"));
+    }
+
+    #[test]
+    fn division_by_literal_attaches_to_binary_expression_to_preserve_compile_errors() {
+        let source = "pub fn div(x: i32) -> i32 {\n    x / 1\n}\n";
+        let one = source.find('1').expect("literal 1");
+        let edits = vec![SourceEdit {
+            id: 0,
+            range: one..one + 1,
+            replacement: "0".to_owned(),
+        }];
+        let rewritten = rewrite_source(source, &edits);
+        assert_eq!(rewritten.included, vec![0]);
+        assert!(
+            rewritten.text.contains("0 => { x / 0 }"),
+            "divisor mutation must keep x / 0 visible to rustc lints: {}",
+            rewritten.text
+        );
     }
 
     #[test]

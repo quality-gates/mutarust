@@ -33,7 +33,7 @@ use crate::schemata::{
     ACTIVE_MUTANT_VARIABLE, CompiledTestExecutable, RewrittenSource, SourceEdit,
     inspect_schemata_workspace, parse_cargo_json_messages, prune_from_errors, rewrite_source,
 };
-use crate::workspace_snapshot::{WorkspaceSnapshot, write_scratch_file};
+use crate::workspace_snapshot::{WorkspaceSnapshot, create_scratch_file, write_scratch_file};
 use crate::{Mutation, Registry, SourceError};
 
 static NEXT_TEMPORARY_WORKSPACE: AtomicU64 = AtomicU64::new(0);
@@ -1808,13 +1808,13 @@ fn run_schemata_cargo_build(
     let manifest = copied_path(workspace, temporary, &workspace.manifest)?;
     let messages_path = temporary.join("cargo-messages");
     let stderr_path = temporary.join("cargo-stderr");
-    let messages_file = fs::File::create(&messages_path).map_err(|error| {
+    let messages_file = create_scratch_file(temporary, &messages_path).map_err(|error| {
         run_error(format!(
             "could not create Cargo message file {}: {error}",
             messages_path.display()
         ))
     })?;
-    let stderr_file = fs::File::create(&stderr_path).map_err(|error| {
+    let stderr_file = create_scratch_file(temporary, &stderr_path).map_err(|error| {
         run_error(format!(
             "could not create Cargo diagnostic file {}: {error}",
             stderr_path.display()
@@ -5564,20 +5564,10 @@ impl WorkerScratch {
     }
 
     fn restore_dirty(&mut self) -> Result<(), RunError> {
-        let Some(dirty) = self.dirty.take() else {
+        if self.dirty.take().is_none() {
             return Ok(());
-        };
-        write_scratch_file(
-            self.temporary.path(),
-            &dirty.path,
-            dirty.original.as_bytes(),
-        )
-        .map_err(|error| {
-            run_error(format!(
-                "could not restore {}: {error}",
-                dirty.path.display()
-            ))
-        })
+        }
+        self.snapshot.restore(None).map(|_| ()).map_err(run_error)
     }
 
     fn ensure_dirty_for(

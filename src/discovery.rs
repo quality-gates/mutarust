@@ -2370,25 +2370,24 @@ fn active_package_features(metadata: &Metadata, package: &Package) -> BTreeSet<S
             .map(|node| node.features.iter().map(ToString::to_string).collect())
             .unwrap_or_default();
     }
+    let Some(dir) = package_directory(package) else {
+        return BTreeSet::new();
+    };
     resolve_workspace_features(metadata)
-        .remove(package.name.as_str())
+        .remove(&dir)
         .unwrap_or_default()
 }
 
 struct WorkspaceFeatureState<'a> {
-    members: HashMap<&'a str, &'a Package>,
-    active_features: HashMap<&'a str, BTreeSet<String>>,
-    active_deps: HashMap<&'a str, BTreeSet<String>>,
+    members: HashMap<PathBuf, &'a Package>,
+    active_features: HashMap<PathBuf, BTreeSet<String>>,
+    active_deps: HashMap<PathBuf, BTreeSet<String>>,
 }
 
-fn resolve_workspace_features(metadata: &Metadata) -> HashMap<String, BTreeSet<String>> {
+fn resolve_workspace_features(metadata: &Metadata) -> HashMap<PathBuf, BTreeSet<String>> {
     let mut state = WorkspaceFeatureState::seed(metadata);
     while state.step() {}
-    state
-        .active_features
-        .into_iter()
-        .map(|(name, features)| (name.to_owned(), features))
-        .collect()
+    state.active_features
 }
 
 impl<'a> WorkspaceFeatureState<'a> {
@@ -2400,13 +2399,13 @@ impl<'a> WorkspaceFeatureState<'a> {
             if !metadata.workspace_members.contains(&package.id) {
                 continue;
             }
-            let name = package.name.as_str();
-            members.insert(name, package);
+            let Some(dir) = package_directory(package) else {
+                continue;
+            };
             let mut features = BTreeSet::new();
             if package.features.contains_key("default") {
                 features.insert("default".to_owned());
             }
-            active_features.insert(name, features);
             let deps = package
                 .dependencies
                 .iter()
@@ -2418,7 +2417,9 @@ impl<'a> WorkspaceFeatureState<'a> {
                         .to_owned()
                 })
                 .collect();
-            active_deps.insert(name, deps);
+            members.insert(dir.clone(), package);
+            active_features.insert(dir.clone(), features);
+            active_deps.insert(dir, deps);
         }
         Self {
             members,
@@ -2429,71 +2430,71 @@ impl<'a> WorkspaceFeatureState<'a> {
 
     fn step(&mut self) -> bool {
         let mut changed = false;
-        let names: Vec<&'a str> = self.members.keys().copied().collect();
-        for name in names {
-            let package = self.members[name];
-            changed |= self.propagate_dependencies(name, package);
-            changed |= self.propagate_features(name, package);
+        let dirs: Vec<PathBuf> = self.members.keys().cloned().collect();
+        for dir in &dirs {
+            let package = self.members[dir];
+            changed |= self.propagate_dependencies(dir, package);
+            changed |= self.propagate_features(dir, package);
         }
         changed
     }
 
-    fn propagate_dependencies(&mut self, name: &'a str, package: &'a Package) -> bool {
+    fn propagate_dependencies(&mut self, dir: &Path, package: &'a Package) -> bool {
         let mut changed = false;
-        let active_aliases = self.active_deps.get(name).cloned().unwrap_or_default();
+        let active_aliases = self.active_deps.get(dir).cloned().unwrap_or_default();
         for dep in &package.dependencies {
             let alias = dep.rename.as_deref().unwrap_or(dep.name.as_str());
             if dep.optional && !active_aliases.contains(alias) {
                 continue;
             }
-            let Some(&target) = self.members.get(dep.name.as_str()) else {
+            let Some((target_dir, target)) = self.workspace_dep_target(dep) else {
                 continue;
             };
             if dep.uses_default_features && target.features.contains_key("default") {
-                changed |= self.enable_feature(target.name.as_str(), "default");
+                changed |= self.enable_feature(&target_dir, "default");
             }
             for feature in &dep.features {
-                changed |= self.enable_feature(target.name.as_str(), feature);
+                changed |= self.enable_feature(&target_dir, feature);
             }
         }
         changed
     }
 
-    fn propagate_features(&mut self, name: &'a str, package: &'a Package) -> bool {
+    fn propagate_features(&mut self, dir: &Path, package: &'a Package) -> bool {
         let mut changed = false;
-        let current = self.active_features.get(name).cloned().unwrap_or_default();
+        let current = self.active_features.get(dir).cloned().unwrap_or_default();
         for feature in current {
             let Some(entries) = package.features.get(&feature) else {
                 continue;
             };
             for entry in entries {
-                changed |= self.apply_feature_entry(name, package, entry);
+                changed |= self.apply_feature_entry(dir, package, entry);
             }
         }
         changed
     }
 
-    fn apply_feature_entry(&mut self, name: &'a str, package: &'a Package, entry: &str) -> bool {
+    fn apply_feature_entry(&mut self, dir: &Path, package: &'a Package, entry: &str) -> bool {
         if let Some(alias) = entry.strip_prefix("dep:") {
-            return self.enable_dep(name, alias);
+            return self.enable_dep(dir, alias);
         }
         if let Some((raw_alias, sub_feature)) = entry.split_once('/') {
-            return self.apply_dep_feature(name, package, raw_alias, sub_feature);
+            return self.apply_dep_feature(dir, package, raw_alias, sub_feature);
         }
         let mut changed = false;
         if package.features.contains_key(entry) {
-            changed |= self.enable_feature(name, entry);
+            changed |= self.enable_feature(dir, entry);
         }
         if package_has_optional_dep(package, entry) {
-            changed |= self.enable_dep(name, entry);
-            changed |= self.enable_feature(name, entry);
+            changed |= self.enable_dep(dir, entry);
+            changed |= self.enable_feature(dir, entry);
         }
         changed
     }
 
     fn apply_dep_feature(
         &mut self,
-        name: &'a str,
+        dir: &Path,
         package: &'a Package,
         raw_alias: &str,
         sub_feature: &str,
@@ -2504,14 +2505,14 @@ impl<'a> WorkspaceFeatureState<'a> {
         };
         let mut changed = false;
         if !weak {
-            changed |= self.enable_dep(name, alias);
+            changed |= self.enable_dep(dir, alias);
             if package.features.contains_key(alias) || package_has_optional_dep(package, alias) {
-                changed |= self.enable_feature(name, alias);
+                changed |= self.enable_feature(dir, alias);
             }
         }
         let dep_is_active = self
             .active_deps
-            .get(name)
+            .get(dir)
             .is_some_and(|deps| deps.contains(alias));
         if dep_is_active {
             changed |= self.enable_member_dep_feature(package, alias, sub_feature);
@@ -2529,24 +2530,37 @@ impl<'a> WorkspaceFeatureState<'a> {
         for dep in &package.dependencies {
             let dep_alias = dep.rename.as_deref().unwrap_or(dep.name.as_str());
             if dep_alias == alias {
-                if let Some(&target) = self.members.get(dep.name.as_str()) {
-                    changed |= self.enable_feature(target.name.as_str(), sub_feature);
+                if let Some((target_dir, _)) = self.workspace_dep_target(dep) {
+                    changed |= self.enable_feature(&target_dir, sub_feature);
                 }
             }
         }
         changed
     }
 
-    fn enable_feature(&mut self, member: &'a str, feature: &str) -> bool {
+    fn workspace_dep_target(
+        &self,
+        dep: &cargo_metadata::Dependency,
+    ) -> Option<(PathBuf, &'a Package)> {
+        if dep.source.is_some() {
+            return None;
+        }
+        let path = dep.path.as_ref()?;
+        let canonical = canonical_path(path.as_std_path()).ok()?;
+        let target = *self.members.get(&canonical)?;
+        (target.name.as_str() == dep.name.as_str()).then_some((canonical, target))
+    }
+
+    fn enable_feature(&mut self, member: &Path, feature: &str) -> bool {
         self.active_features
-            .entry(member)
+            .entry(member.to_path_buf())
             .or_default()
             .insert(feature.to_owned())
     }
 
-    fn enable_dep(&mut self, member: &'a str, alias: &str) -> bool {
+    fn enable_dep(&mut self, member: &Path, alias: &str) -> bool {
         self.active_deps
-            .entry(member)
+            .entry(member.to_path_buf())
             .or_default()
             .insert(alias.to_owned())
     }

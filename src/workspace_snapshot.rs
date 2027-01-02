@@ -11,6 +11,8 @@ const COARSE_CLOCK_SAFETY_WINDOW: Duration = Duration::from_secs(2);
 
 pub(crate) struct WorkspaceSnapshot {
     root: PathBuf,
+    #[cfg(unix)]
+    root_id: (u64, u64),
     skip_top: Vec<String>,
     entries: BTreeMap<PathBuf, SnapshotEntry>,
 }
@@ -67,9 +69,10 @@ struct ScanState<'a> {
     removed_any: bool,
 }
 
-/// Writes bytes to a scratch file inside `root` without following any symlinked
-/// parent directory, symlinked target, hard link, or read-only file.
-pub(crate) fn write_scratch_file(root: &Path, path: &Path, bytes: &[u8]) -> io::Result<()> {
+/// Creates a fresh scratch file inside `root` without following any symlinked
+/// root, parent directory, target, hard link, or read-only file.
+pub(crate) fn create_scratch_file(root: &Path, path: &Path) -> io::Result<fs::File> {
+    verify_real_directory(root)?;
     let relative = path.strip_prefix(root).map_err(|_| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -88,7 +91,29 @@ pub(crate) fn write_scratch_file(root: &Path, path: &Path, bytes: &[u8]) -> io::
             fs::remove_file(path)?;
         }
     }
-    fs::write(path, bytes)
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+}
+
+/// Writes bytes to a scratch file inside `root` without following any symlinked
+/// root, parent directory, symlinked target, hard link, or read-only file.
+pub(crate) fn write_scratch_file(root: &Path, path: &Path, bytes: &[u8]) -> io::Result<()> {
+    use std::io::Write;
+    let mut file = create_scratch_file(root, path)?;
+    file.write_all(bytes)
+}
+
+fn verify_real_directory(path: &Path) -> io::Result<fs::Metadata> {
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.file_type().is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("scratch root {} is not a real directory", path.display()),
+        ));
+    }
+    Ok(metadata)
 }
 
 fn ensure_real_parent_dirs(root: &Path, relative: &Path) -> io::Result<()> {
@@ -135,16 +160,22 @@ fn is_private_regular_file(metadata: &fs::Metadata) -> bool {
 
 impl WorkspaceSnapshot {
     pub(crate) fn capture(root: &Path, skip_top: &[&str]) -> Result<Self, String> {
+        let root_meta = verify_real_directory(root)
+            .map_err(|error| format!("could not inspect {}: {error}", root.display()))?;
         let mut entries = BTreeMap::new();
         capture_dir(root, root, skip_top, &mut entries)?;
         Ok(Self {
             root: root.to_path_buf(),
+            #[cfg(unix)]
+            root_id: (root_meta.dev(), root_meta.ino()),
             skip_top: skip_top.iter().map(|name| (*name).to_owned()).collect(),
             entries,
         })
     }
 
     pub(crate) fn materialize_into(&self, destination: &Path) -> Result<Self, String> {
+        let dest_meta = verify_real_directory(destination)
+            .map_err(|error| format!("could not inspect {}: {error}", destination.display()))?;
         let mut entries = BTreeMap::new();
         for (relative, entry) in &self.entries {
             let target = destination.join(relative);
@@ -153,12 +184,15 @@ impl WorkspaceSnapshot {
         }
         Ok(Self {
             root: destination.to_path_buf(),
+            #[cfg(unix)]
+            root_id: (dest_meta.dev(), dest_meta.ino()),
             skip_top: self.skip_top.clone(),
             entries,
         })
     }
 
     pub(crate) fn restore(&mut self, skip_relative: Option<&Path>) -> Result<bool, String> {
+        self.verify_root_unchanged()?;
         let mut state = ScanState {
             root: &self.root,
             skip_top: &self.skip_top,
@@ -184,6 +218,18 @@ impl WorkspaceSnapshot {
             skip_relative,
         )?;
         Ok(removed_any || restored_any)
+    }
+
+    fn verify_root_unchanged(&self) -> Result<(), String> {
+        let meta = verify_real_directory(&self.root)
+            .map_err(|error| format!("scratch root {} invalid: {error}", self.root.display()))?;
+        #[cfg(unix)]
+        if (meta.dev(), meta.ino()) != self.root_id {
+            return Err(format!("scratch root {} was replaced", self.root.display()));
+        }
+        #[cfg(not(unix))]
+        let _ = meta;
+        Ok(())
     }
 }
 
@@ -614,6 +660,12 @@ mod tests {
         fs::set_permissions(&target, fs::Permissions::from_mode(0o444)).expect("chmod ro");
         assert!(snapshot.restore(None).expect("restore readonly target"));
         write_scratch_file(&scratch, &target, b"writable-again").expect("rewrite target");
+
+        // Replace scratch root itself with symlink to outside dir: restore must reject.
+        fs::remove_dir_all(&scratch).expect("rm scratch");
+        symlink(&outside_dir, &scratch).expect("symlink scratch root");
+        assert!(snapshot.restore(None).is_err());
+        assert_eq!(fs::read(&outside).expect("read outside"), b"user-source");
 
         let _ = fs::remove_dir_all(&base);
     }
