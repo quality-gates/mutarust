@@ -351,6 +351,10 @@ fn assign_edits_to_nodes<'a>(
         BTreeMap::<(usize, Reverse<usize>), (NodeKind, usize, Vec<&SourceEdit>)>::new();
     let mut excluded = Vec::new();
     for edit in edits {
+        if replacement_is_type_polymorphic(&edit.replacement) {
+            excluded.push(edit.id);
+            continue;
+        }
         let Some(node) = best_enclosing_node(nodes, &edit.range) else {
             excluded.push(edit.id);
             continue;
@@ -373,6 +377,10 @@ fn assign_edits_to_nodes<'a>(
         )
         .collect();
     (chosen, excluded)
+}
+
+fn replacement_is_type_polymorphic(replacement: &str) -> bool {
+    replacement.contains("Option::None") || replacement.contains("Default::default()")
 }
 
 fn best_enclosing_node<'a>(nodes: &'a [NodeEntry], edit: &Range<usize>) -> Option<&'a NodeEntry> {
@@ -1002,5 +1010,20 @@ pub fn calc(a: i32, b: i32) -> i32 {
         assert_eq!(rewritten.excluded, vec![0]);
         assert!(rewritten.text.contains("fn __mutarust_active_mutant()"));
         assert!(syn::parse_file(&rewritten.text).is_ok());
+    }
+
+    #[test]
+    fn polymorphic_replacements_defer_to_individual_compilation() {
+        let source =
+            "fn generic_context<T>(_: Option<T>) {}\npub fn call() { generic_context(Some(1)); }\n";
+        let start = source.find("Some(1)").expect("Some(1)");
+        let edits = vec![SourceEdit {
+            id: 0,
+            range: start..start + "Some(1)".len(),
+            replacement: "::core::option::Option::None".to_owned(),
+        }];
+        let rewritten = rewrite_source(source, &edits);
+        assert!(rewritten.included.is_empty());
+        assert_eq!(rewritten.excluded, vec![0]);
     }
 }
