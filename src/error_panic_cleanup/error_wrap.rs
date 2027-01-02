@@ -12,6 +12,9 @@ impl Mutator for ErrorWrapMutator {
     }
 
     fn mutations_from_parsed(&self, source: &str, file: &syn::File) -> Vec<Mutation> {
+        if !source.contains("Error") {
+            return Vec::new();
+        }
         let crates = standard_crates(&file.items);
         if !crates.core_available {
             return Vec::new();

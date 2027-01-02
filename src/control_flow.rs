@@ -195,6 +195,9 @@ struct LoopControlVisitor<'a> {
 }
 
 fn collect_loop_control(source: &str, file: &syn::File) -> Vec<Mutation> {
+    if !source.contains("break") && !source.contains("continue") {
+        return Vec::new();
+    }
     let mut visitor = LoopControlVisitor {
         source,
         loop_depth: 0,

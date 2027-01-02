@@ -17,7 +17,7 @@ use crate::expression::{
 };
 use crate::mutator::span_range;
 
-pub(crate) const FUSED_COUNT: usize = 22;
+pub(crate) const FUSED_COUNT: usize = 23;
 
 const SLOT_ARITHMETIC_ASSIGN_INVERT: usize = 0;
 const SLOT_ARITHMETIC_ASSIGNMENT: usize = 1;
@@ -41,6 +41,7 @@ const SLOT_NUMBERS_DECREMENTER: usize = 18;
 const SLOT_NUMBERS_FLOAT_NEGATE: usize = 19;
 const SLOT_NUMBERS_INCREMENTER: usize = 20;
 const SLOT_STATEMENT_REMOVE: usize = 21;
+const SLOT_STATEMENT_REMOVE_SELF_ASSIGN: usize = 22;
 
 pub(crate) fn fused_slot(name: &str) -> Option<usize> {
     const NAMES: [&str; FUSED_COUNT] = [
@@ -66,6 +67,7 @@ pub(crate) fn fused_slot(name: &str) -> Option<usize> {
         "numbers/float-negate",
         "numbers/incrementer",
         "statement/remove",
+        "statement/remove-self-assign",
     ];
     NAMES.binary_search(&name).ok()
 }
@@ -384,5 +386,16 @@ impl<'ast> Visit<'ast> for FusedVisitor<'_> {
             }
         }
         visit::visit_block(self, block);
+    }
+
+    fn visit_stmt(&mut self, statement: &'ast syn::Stmt) {
+        if self.enabled(SLOT_STATEMENT_REMOVE_SELF_ASSIGN) {
+            if let syn::Stmt::Expr(Expr::Assign(assignment), Some(_)) = statement {
+                if crate::value::is_safe_self_assignment(assignment) {
+                    self.push_span(SLOT_STATEMENT_REMOVE_SELF_ASSIGN, statement.span(), "");
+                }
+            }
+        }
+        visit::visit_stmt(self, statement);
     }
 }

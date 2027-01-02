@@ -34,6 +34,9 @@ impl Mutator for SelectionMutator {
     }
 
     fn mutations_from_parsed(&self, source: &str, file: &syn::File) -> Vec<Mutation> {
+        if !source.contains("select") {
+            return Vec::new();
+        }
         let mut visitor = SelectionVisitor {
             source,
             kind: self.kind,

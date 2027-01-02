@@ -13,7 +13,7 @@ impl Mutator for RecoveryMutator {
     }
 
     fn mutations_from_parsed(&self, source: &str, file: &syn::File) -> Vec<Mutation> {
-        if !standard_crates(&file.items).std_available {
+        if !source.contains("catch_unwind") || !standard_crates(&file.items).std_available {
             return Vec::new();
         }
         let mut visitor = RecoveryVisitor {

@@ -19,6 +19,9 @@ impl Mutator for ReturnValueMutator {
     }
 
     fn mutations_from_parsed(&self, source: &str, file: &syn::File) -> Vec<Mutation> {
+        if !source.contains("return") {
+            return Vec::new();
+        }
         let default_types = collect_default_types(file);
         let mut visitor = ReturnVisitor {
             source,

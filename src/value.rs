@@ -52,21 +52,24 @@ impl Mutator for ValueMutator {
     }
 
     fn mutations_from_parsed(&self, source: &str, file: &syn::File) -> Vec<Mutation> {
-        let shadows = ShadowedNames::collect_items(file.items.iter());
-
         match self.kind {
             ValueKind::CompositeFieldClear => CompositeVisitor::mutations(
                 source,
                 file,
-                shadows,
+                ShadowedNames::collect_items(file.items.iter()),
                 derived_default_names(file.items.iter()),
             ),
-            ValueKind::ContextNil => ContextVisitor::mutations(
-                source,
-                file,
-                shadows,
-                context_signatures_for_items(&file.items),
-            ),
+            ValueKind::ContextNil => {
+                if !source.contains("Some") {
+                    return Vec::new();
+                }
+                ContextVisitor::mutations(
+                    source,
+                    file,
+                    ShadowedNames::collect_items(file.items.iter()),
+                    context_signatures_for_items(&file.items),
+                )
+            }
             ValueKind::RemoveSelfAssign => SelfAssignVisitor::mutations(source, file),
         }
     }

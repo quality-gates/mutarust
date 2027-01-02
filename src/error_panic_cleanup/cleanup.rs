@@ -18,6 +18,9 @@ impl Mutator for CleanupMutator {
     }
 
     fn mutations_from_parsed(&self, source: &str, file: &syn::File) -> Vec<Mutation> {
+        if !source.contains("drop") {
+            return Vec::new();
+        }
         let crates = standard_crates(&file.items);
         let mut drop_types = DropTypeVisitor::new(crates);
         drop_types.visit_file(file);
