@@ -11,8 +11,13 @@ use std::process::Command;
 use std::rc::Rc;
 use syn::{Expr, Item, ItemMacro, ItemMod, Lit, Meta};
 
+struct CachedSource {
+    text: Rc<String>,
+    parsed: Option<Rc<syn::File>>,
+}
+
 thread_local! {
-    static AST_CACHE: RefCell<HashMap<PathBuf, Option<Rc<syn::File>>>> = RefCell::new(HashMap::new());
+    static AST_CACHE: RefCell<HashMap<PathBuf, Option<CachedSource>>> = RefCell::new(HashMap::new());
     static RUSTC_CFG_CACHE: RefCell<HashMap<(OsString, Option<PathBuf>), Option<BTreeSet<String>>>> = RefCell::new(HashMap::new());
     static DISCOVERED_METADATA: RefCell<Vec<Metadata>> = const { RefCell::new(Vec::new()) };
 }
@@ -21,14 +26,28 @@ fn parse_file_cached(path: &Path) -> Option<Rc<syn::File>> {
     AST_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
         if let Some(entry) = cache.get(path) {
-            return entry.clone();
+            return entry.as_ref().and_then(|source| source.parsed.clone());
         }
-        let parsed = fs::read_to_string(path)
-            .ok()
-            .and_then(|text| syn::parse_file(&text).ok())
-            .map(Rc::new);
-        cache.insert(path.to_path_buf(), parsed.clone());
+        let entry = fs::read_to_string(path).ok().map(|text| {
+            let parsed = syn::parse_file(&text).ok().map(Rc::new);
+            CachedSource {
+                text: Rc::new(text),
+                parsed,
+            }
+        });
+        let parsed = entry.as_ref().and_then(|source| source.parsed.clone());
+        cache.insert(path.to_path_buf(), entry);
         parsed
+    })
+}
+
+pub(crate) fn take_cached_source(path: &Path) -> Option<(Rc<String>, Option<Rc<syn::File>>)> {
+    AST_CACHE.with(|cache| {
+        cache
+            .borrow_mut()
+            .remove(path)
+            .flatten()
+            .map(|entry| (entry.text, entry.parsed))
     })
 }
 
@@ -58,6 +77,7 @@ pub fn find_rust_sources(targets: &[String]) -> Result<Vec<PathBuf>, SourceError
 pub(crate) fn find_rust_sources_with_metadata(
     targets: &[String],
 ) -> Result<(Vec<PathBuf>, Vec<Metadata>), SourceError> {
+    AST_CACHE.with(|cache| cache.borrow_mut().clear());
     RUSTC_CFG_CACHE.with(|cache| cache.borrow_mut().clear());
     DISCOVERED_METADATA.with(|cache| cache.borrow_mut().clear());
     let requested = default_targets(targets);
@@ -1131,7 +1151,13 @@ fn list_or_path_name(configuration: &Meta) -> String {
 }
 
 fn target_flag_is_active(name: &str, configurations: &BTreeSet<String>) -> bool {
-    configurations.contains(name) || !is_known_configuration_flag(name)
+    if !is_known_configuration_flag(name) {
+        return true;
+    }
+    if configurations.is_empty() {
+        return host_rustc_configurations().contains(name);
+    }
+    configurations.contains(name)
 }
 
 fn target_configuration_is_active(
@@ -1144,9 +1170,19 @@ fn target_configuration_is_active(
     let Some(configuration_name) = value.path.get_ident() else {
         return false;
     };
+    if !is_known_configuration_value(configuration_name) {
+        return true;
+    }
+    let key = format!("{configuration_name}=\"{configuration_value}\"");
+    if configurations.is_empty() {
+        return host_rustc_configurations().contains(&key);
+    }
+    configurations.contains(&key)
+}
 
-    configurations.contains(&format!("{configuration_name}=\"{configuration_value}\""))
-        || !is_known_configuration_value(configuration_name)
+fn host_rustc_configurations() -> BTreeSet<String> {
+    let compiler = env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    rustc_configurations_for(&compiler, None).unwrap_or_else(default_rustc_configurations)
 }
 
 fn is_known_configuration_flag(name: &str) -> bool {
@@ -1168,9 +1204,7 @@ fn direct_rustc_configurations(directory: &Path) -> Result<Vec<BTreeSet<String>>
 
     if let Some(targets) = targets {
         if targets.is_empty() {
-            return Ok(rustc_configurations_for(&compiler, None)
-                .map(|configurations| vec![configurations])
-                .unwrap_or_else(|| vec![default_rustc_configurations()]));
+            return Ok(vec![BTreeSet::new()]);
         }
 
         return targets
@@ -1197,9 +1231,7 @@ fn direct_rustc_configurations(directory: &Path) -> Result<Vec<BTreeSet<String>>
             .collect();
     }
 
-    Ok(rustc_configurations_for(&compiler, None)
-        .map(|configurations| vec![configurations])
-        .unwrap_or_else(|| vec![default_rustc_configurations()]))
+    Ok(vec![BTreeSet::new()])
 }
 
 fn rustc_configurations_for(

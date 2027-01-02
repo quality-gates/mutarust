@@ -169,7 +169,7 @@ impl<'ast> Visit<'ast> for BranchIfVisitor<'_> {
     }
 }
 
-fn add_nonempty_block(source: &str, mutations: &mut Vec<Mutation>, block: &Block) {
+pub(crate) fn add_nonempty_block(source: &str, mutations: &mut Vec<Mutation>, block: &Block) {
     if let Some(range) = block_statement_range(source, block) {
         mutations.push(Mutation::new(range, ""));
     }
@@ -341,7 +341,7 @@ impl<'ast> Visit<'ast> for LoopConditionVisitor<'_> {
     }
 }
 
-fn is_false_literal(expression: &Expr) -> bool {
+pub(crate) fn is_false_literal(expression: &Expr) -> bool {
     matches!(
         expression,
         Expr::Lit(ExprLit {
@@ -381,7 +381,7 @@ impl<'ast> Visit<'ast> for LoopRangeBreakVisitor<'_> {
     }
 }
 
-fn for_body_insertion_offset(source: &str, expression: &ExprForLoop) -> Option<usize> {
+pub(crate) fn for_body_insertion_offset(source: &str, expression: &ExprForLoop) -> Option<usize> {
     let open = expression.body.brace_token.span.open().byte_range();
     let offset = expression
         .attrs
@@ -393,7 +393,10 @@ fn for_body_insertion_offset(source: &str, expression: &ExprForLoop) -> Option<u
     (offset <= source.len() && source.is_char_boundary(offset)).then_some(offset)
 }
 
-fn starts_with_current_loop_break(block: &Block, loop_label: Option<&syn::Label>) -> bool {
+pub(crate) fn starts_with_current_loop_break(
+    block: &Block,
+    loop_label: Option<&syn::Label>,
+) -> bool {
     let Some(Stmt::Expr(Expr::Break(expression), Some(_))) = block.stmts.first() else {
         return false;
     };
@@ -442,7 +445,7 @@ impl<'ast> Visit<'ast> for StatementRemoveVisitor<'_> {
     }
 }
 
-fn removable_statement(statement: &Stmt) -> bool {
+pub(crate) fn removable_statement(statement: &Stmt) -> bool {
     match statement {
         Stmt::Expr(expression, Some(_)) => removable_expression(expression),
         Stmt::Macro(statement) => statement.semi_token.is_some(),

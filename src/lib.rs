@@ -29,6 +29,7 @@ mod evidence;
 mod execution;
 mod expression;
 mod filter;
+mod fused_mutators;
 mod git;
 mod mutator;
 mod progress;

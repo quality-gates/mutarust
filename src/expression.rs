@@ -378,7 +378,7 @@ impl<'ast> Visit<'ast> for NumberVisitor<'_> {
     }
 }
 
-fn adjust_integer(
+pub(crate) fn adjust_integer(
     source: &str,
     literal: &syn::LitInt,
     amount: i8,
@@ -443,7 +443,7 @@ fn signed_integer_bounds(suffix: &str) -> Option<(i128, i128)> {
     }
 }
 
-fn adjust_float(
+pub(crate) fn adjust_float(
     source: &str,
     literal: &syn::LitFloat,
     amount: i8,
@@ -472,7 +472,7 @@ fn adjust_float(
     }
 }
 
-fn zero_float(source: &str, literal: &syn::LitFloat) -> Option<(Range<usize>, String)> {
+pub(crate) fn zero_float(source: &str, literal: &syn::LitFloat) -> Option<(Range<usize>, String)> {
     let range = span_range(source, literal.span())?;
     let valid = match literal.suffix() {
         "f32" => literal
@@ -560,32 +560,86 @@ impl<'ast> Visit<'ast> for UnaryMinusVisitor<'_> {
     }
 }
 
+pub(crate) fn arithmetic_base_replacement(operator: &BinOp) -> Option<&'static str> {
+    match operator {
+        BinOp::Add(_) => Some("-"),
+        BinOp::Sub(_) => Some("+"),
+        BinOp::Mul(_) => Some("/"),
+        BinOp::Div(_) => Some("*"),
+        BinOp::Rem(_) => Some("*"),
+        _ => None,
+    }
+}
+
+pub(crate) fn arithmetic_bitwise_replacement(operator: &BinOp) -> Option<&'static str> {
+    match operator {
+        BinOp::BitAnd(_) => Some("|"),
+        BinOp::BitOr(_) => Some("&"),
+        BinOp::BitXor(_) => Some("&"),
+        BinOp::Shl(_) => Some(">>"),
+        BinOp::Shr(_) => Some("<<"),
+        _ => None,
+    }
+}
+
+pub(crate) fn arithmetic_assignment_replacement(operator: &BinOp) -> Option<&'static str> {
+    match operator {
+        BinOp::AddAssign(_)
+        | BinOp::SubAssign(_)
+        | BinOp::MulAssign(_)
+        | BinOp::DivAssign(_)
+        | BinOp::RemAssign(_)
+        | BinOp::BitAndAssign(_)
+        | BinOp::BitOrAssign(_)
+        | BinOp::BitXorAssign(_)
+        | BinOp::ShlAssign(_)
+        | BinOp::ShrAssign(_) => Some("="),
+        _ => None,
+    }
+}
+
+pub(crate) fn conditional_negated_replacement(operator: &BinOp) -> Option<&'static str> {
+    match operator {
+        BinOp::Gt(_) => Some("<="),
+        BinOp::Lt(_) => Some(">="),
+        BinOp::Ge(_) => Some("<"),
+        BinOp::Le(_) => Some(">"),
+        BinOp::Eq(_) => Some("!="),
+        BinOp::Ne(_) => Some("=="),
+        _ => None,
+    }
+}
+
+pub(crate) fn expression_comparison_replacement(operator: &BinOp) -> Option<&'static str> {
+    match operator {
+        BinOp::Lt(_) => Some("<="),
+        BinOp::Le(_) => Some("<"),
+        BinOp::Gt(_) => Some(">="),
+        BinOp::Ge(_) => Some(">"),
+        _ => None,
+    }
+}
+
+pub(crate) fn expression_logical_replacement(operator: &BinOp) -> Option<&'static str> {
+    match operator {
+        BinOp::And(_) => Some("||"),
+        BinOp::Or(_) => Some("&&"),
+        _ => None,
+    }
+}
+
 impl BinaryOperatorMutator {
     pub(crate) fn arithmetic_base() -> Self {
         Self {
             name: "arithmetic/base",
-            replacement: |operator| match operator {
-                BinOp::Add(_) => Some("-"),
-                BinOp::Sub(_) => Some("+"),
-                BinOp::Mul(_) => Some("/"),
-                BinOp::Div(_) => Some("*"),
-                BinOp::Rem(_) => Some("*"),
-                _ => None,
-            },
+            replacement: arithmetic_base_replacement,
         }
     }
 
     pub(crate) fn arithmetic_bitwise() -> Self {
         Self {
             name: "arithmetic/bitwise",
-            replacement: |operator| match operator {
-                BinOp::BitAnd(_) => Some("|"),
-                BinOp::BitOr(_) => Some("&"),
-                BinOp::BitXor(_) => Some("&"),
-                BinOp::Shl(_) => Some(">>"),
-                BinOp::Shr(_) => Some("<<"),
-                _ => None,
-            },
+            replacement: arithmetic_bitwise_replacement,
         }
     }
 
@@ -599,63 +653,33 @@ impl BinaryOperatorMutator {
     pub(crate) fn arithmetic_assignment() -> Self {
         Self {
             name: "arithmetic/assignment",
-            replacement: |operator| match operator {
-                BinOp::AddAssign(_)
-                | BinOp::SubAssign(_)
-                | BinOp::MulAssign(_)
-                | BinOp::DivAssign(_)
-                | BinOp::RemAssign(_)
-                | BinOp::BitAndAssign(_)
-                | BinOp::BitOrAssign(_)
-                | BinOp::BitXorAssign(_)
-                | BinOp::ShlAssign(_)
-                | BinOp::ShrAssign(_) => Some("="),
-                _ => None,
-            },
+            replacement: arithmetic_assignment_replacement,
         }
     }
 
     pub(crate) fn conditional_negated() -> Self {
         Self {
             name: "conditional/negated",
-            replacement: |operator| match operator {
-                BinOp::Gt(_) => Some("<="),
-                BinOp::Lt(_) => Some(">="),
-                BinOp::Ge(_) => Some("<"),
-                BinOp::Le(_) => Some(">"),
-                BinOp::Eq(_) => Some("!="),
-                BinOp::Ne(_) => Some("=="),
-                _ => None,
-            },
+            replacement: conditional_negated_replacement,
         }
     }
 
     pub(crate) fn expression_comparison() -> Self {
         Self {
             name: "expression/comparison",
-            replacement: |operator| match operator {
-                BinOp::Lt(_) => Some("<="),
-                BinOp::Le(_) => Some("<"),
-                BinOp::Gt(_) => Some(">="),
-                BinOp::Ge(_) => Some(">"),
-                _ => None,
-            },
+            replacement: expression_comparison_replacement,
         }
     }
 
     pub(crate) fn expression_logical() -> Self {
         Self {
             name: "expression/logical",
-            replacement: |operator| match operator {
-                BinOp::And(_) => Some("||"),
-                BinOp::Or(_) => Some("&&"),
-                _ => None,
-            },
+            replacement: expression_logical_replacement,
         }
     }
 }
 
-fn assign_invert_replacement(operator: &BinOp) -> Option<&'static str> {
+pub(crate) fn assign_invert_replacement(operator: &BinOp) -> Option<&'static str> {
     arithmetic_assign_replacement(operator).or_else(|| bitwise_assign_replacement(operator))
 }
 

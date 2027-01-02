@@ -18,12 +18,15 @@ use std::sync::atomic::AtomicBool;
 
 use crate::blacklist::Blacklist;
 use crate::coverage::{CoverageMap, PerTestCoverageMap, TestIdentity, TestTarget, parse_lcov};
-use crate::discovery::{find_rust_sources_with_metadata, target_seed_directories};
+use crate::discovery::{
+    find_rust_sources_with_metadata, take_cached_source, target_seed_directories,
+};
 use crate::evidence::{
     EvidencePlanInput, MutationEvidence, SourceLines, StableMutantId, plan_candidate_evidence,
     portable_path_str,
 };
 use crate::filter::{SourceFilter, SourceFilters};
+use crate::fused_mutators::{FUSED_COUNT, collect_fused_mutations, fused_slot};
 use crate::git::ChangedLines;
 use crate::progress::{ProgressCounters, ProgressMonitor};
 use crate::schemata::{
@@ -31,7 +34,7 @@ use crate::schemata::{
     parse_cargo_json_messages, prune_from_errors, rewrite_source, workspace_has_doctests,
 };
 use crate::workspace_snapshot::WorkspaceSnapshot;
-use crate::{Mutation, Mutator, Registry, SourceError};
+use crate::{Mutation, Registry, SourceError};
 
 static NEXT_TEMPORARY_WORKSPACE: AtomicU64 = AtomicU64::new(0);
 static MUTATION_RUN_LOCK: Mutex<()> = Mutex::new(());
@@ -2547,26 +2550,18 @@ fn mutation_plan(
         if !filters.allows_source(&source, &workspace.source_root) {
             continue;
         }
-        let text = fs::read_to_string(&source)
-            .map_err(|error| run_error(format!("could not read {}: {error}", source.display())))?;
+        let loaded = load_source_for_plan(&source)?;
+        let text = loaded.text();
         let lines: Vec<&str> = text.split_inclusive('\n').collect();
         let starts = crate::evidence::line_starts(&lines);
-        let parsed = syn::parse_file(&text).ok();
+        let parsed = loaded.parsed();
         let source_filter = filters
-            .for_source(&source, &text, parsed.as_ref(), Some(&starts))
+            .for_source(&source, text, parsed, Some(&starts))
             .map_err(run_error)?;
         if source_filter.skips_source() {
             continue;
         }
-        let source_rel = source
-            .strip_prefix(&workspace.source_root)
-            .map(Path::to_path_buf)
-            .map_err(|_| {
-                run_error(format!(
-                    "path is outside the stable source root: {}",
-                    source.display()
-                ))
-            })?;
+        let source_rel = relative_source_path(&source, &workspace.source_root)?;
         let source_name = portable_path_str(&source_rel);
         workspaces.push(workspace.clone());
         let scope = CandidateScope {
@@ -2574,11 +2569,11 @@ fn mutation_plan(
             source: &source,
             source_rel: &source_rel,
             source_name: &source_name,
-            text: &text,
+            text,
             lines: &lines,
             line_starts: &starts,
             filter: &source_filter,
-            parsed: parsed.as_ref(),
+            parsed,
             changed_lines,
         };
         let before_file = candidates.len();
@@ -2589,6 +2584,49 @@ fn mutation_plan(
         workspaces,
         candidates,
     })
+}
+
+enum LoadedSource {
+    Cached(std::rc::Rc<String>, Option<std::rc::Rc<syn::File>>),
+    Owned(String, Option<syn::File>),
+}
+
+impl LoadedSource {
+    fn text(&self) -> &str {
+        match self {
+            Self::Cached(text, _) => text.as_str(),
+            Self::Owned(text, _) => text.as_str(),
+        }
+    }
+
+    fn parsed(&self) -> Option<&syn::File> {
+        match self {
+            Self::Cached(_, parsed) => parsed.as_deref(),
+            Self::Owned(_, parsed) => parsed.as_ref(),
+        }
+    }
+}
+
+fn load_source_for_plan(source: &Path) -> Result<LoadedSource, RunError> {
+    if let Some((text, parsed)) = take_cached_source(source) {
+        return Ok(LoadedSource::Cached(text, parsed));
+    }
+    let text = fs::read_to_string(source)
+        .map_err(|error| run_error(format!("could not read {}: {error}", source.display())))?;
+    let parsed = syn::parse_file(&text).ok();
+    Ok(LoadedSource::Owned(text, parsed))
+}
+
+fn relative_source_path(source: &Path, source_root: &Path) -> Result<PathBuf, RunError> {
+    source
+        .strip_prefix(source_root)
+        .map(Path::to_path_buf)
+        .map_err(|_| {
+            run_error(format!(
+                "path is outside the stable source root: {}",
+                source.display()
+            ))
+        })
 }
 
 fn deduplicate_file_candidates(candidates: &mut Vec<MutationCandidate>, start_index: usize) {
@@ -3364,16 +3402,32 @@ fn add_source_candidates(
     let Some(file) = scope.parsed else {
         return Ok(());
     };
+    let fused_mask = enabled_fused_mask(registry);
+    let mut fused_buckets: Option<[Vec<Mutation>; FUSED_COUNT]> = (fused_mask.count_ones() >= 2)
+        .then(|| collect_fused_mutations(scope.text, file, fused_mask));
     for name in registry.names() {
-        let mutator = registry
-            .get(name)
-            .expect("registered mutator name must resolve to a mutator");
+        let syntax_is_guaranteed = registry.guarantees_valid_syntax(name);
+        let mutations = if let (true, Some(buckets), Some(slot)) = (
+            syntax_is_guaranteed,
+            fused_buckets.as_mut(),
+            fused_slot(name),
+        ) {
+            std::mem::take(&mut buckets[slot])
+        } else {
+            let mutator = registry
+                .get(name)
+                .expect("registered mutator name must resolve to a mutator");
+            if syntax_is_guaranteed {
+                mutator.mutations_from_parsed(scope.text, file)
+            } else {
+                mutator.mutations(scope.text)
+            }
+        };
         add_mutator_candidates(
             candidates,
             name,
-            mutator,
-            registry.guarantees_valid_syntax(name),
-            file,
+            mutations,
+            syntax_is_guaranteed,
             scope,
             blacklist,
         )?;
@@ -3381,20 +3435,26 @@ fn add_source_candidates(
     Ok(())
 }
 
+fn enabled_fused_mask(registry: &Registry) -> u32 {
+    let mut mask = 0u32;
+    for name in registry.names() {
+        if registry.guarantees_valid_syntax(name) {
+            if let Some(slot) = fused_slot(name) {
+                mask |= 1u32 << slot;
+            }
+        }
+    }
+    mask
+}
+
 fn add_mutator_candidates(
     candidates: &mut Vec<MutationCandidate>,
     name: &str,
-    mutator: &dyn Mutator,
+    mutations: Vec<Mutation>,
     syntax_is_guaranteed: bool,
-    file: &syn::File,
     scope: &CandidateScope<'_>,
     blacklist: &mut Blacklist,
 ) -> Result<(), RunError> {
-    let mutations = if syntax_is_guaranteed {
-        mutator.mutations_from_parsed(scope.text, file)
-    } else {
-        mutator.mutations(scope.text)
-    };
     let mut seen_stable_ids = HashSet::<[u8; 16]>::with_capacity(mutations.len());
     for mutation in mutations {
         let (range, replacement) = mutation.identity();
