@@ -161,6 +161,16 @@ impl<'a> NodeCollector<'a> {
                 self.collector.block_place(expr.span());
                 visit::visit_expr(self, expr);
             }
+
+            fn visit_block(&mut self, block: &'ast syn::Block) {
+                self.collector.block_place(block.span());
+                visit::visit_block(self, block);
+            }
+
+            fn visit_stmt(&mut self, stmt: &'ast syn::Stmt) {
+                self.collector.block_place(stmt.span());
+                visit::visit_stmt(self, stmt);
+            }
         }
         SubtreeBlocker { collector: self }.visit_expr(expr);
     }
@@ -169,7 +179,7 @@ impl<'a> NodeCollector<'a> {
         let Some(range) = span_range(self.source, span) else {
             return;
         };
-        if kind == NodeKind::Expr && self.blocked_places.contains(&(range.start, range.end)) {
+        if self.blocked_places.contains(&(range.start, range.end)) {
             return;
         }
         self.nodes.push(NodeEntry {
@@ -922,20 +932,25 @@ mod tests {
 
     #[test]
     fn division_by_literal_attaches_to_binary_expression_to_preserve_compile_errors() {
-        let source = "pub fn div(x: i32) -> i32 {\n    x / (1)\n}\n";
-        let one = source.find('1').expect("literal 1");
-        let edits = vec![SourceEdit {
-            id: 0,
-            range: one..one + 1,
-            replacement: "0".to_owned(),
-        }];
-        let rewritten = rewrite_source(source, &edits);
-        assert_eq!(rewritten.included, vec![0]);
-        assert!(
-            rewritten.text.contains("0 => { x / (0) }"),
-            "parenthesized divisor mutation must keep x / (0) visible to rustc lints: {}",
-            rewritten.text
-        );
+        for source in [
+            "pub fn div(x: i32) -> i32 {\n    x / (1)\n}\n",
+            "pub fn div(x: i32) -> i32 {\n    x / { 1 }\n}\n",
+        ] {
+            let one = source.find('1').expect("literal 1");
+            let edits = vec![SourceEdit {
+                id: 0,
+                range: one..one + 1,
+                replacement: "0".to_owned(),
+            }];
+            let rewritten = rewrite_source(source, &edits);
+            assert_eq!(rewritten.included, vec![0]);
+            assert!(
+                rewritten.text.contains("0 => { x / (0) }")
+                    || rewritten.text.contains("0 => { x / { 0 } }"),
+                "divisor mutation must stay inside binary arm: {}",
+                rewritten.text
+            );
+        }
     }
 
     #[test]

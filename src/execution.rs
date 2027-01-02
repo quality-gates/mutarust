@@ -2321,9 +2321,15 @@ fn run_schemata_fallbacks(
         write_scratch_file(compiled.temporary.path(), &copied, original.as_bytes()).map_err(
             |error| run_error(format!("could not restore {}: {error}", copied.display())),
         )?;
-        if let Ok(meta) = fs::metadata(path) {
-            let _ = fs::set_permissions(&copied, meta.permissions());
-        }
+        let permissions = fs::metadata(path)
+            .map_err(|error| run_error(format!("could not inspect {}: {error}", path.display())))?
+            .permissions();
+        fs::set_permissions(&copied, permissions).map_err(|error| {
+            run_error(format!(
+                "could not restore permissions on {}: {error}",
+                copied.display()
+            ))
+        })?;
     }
     let snapshot = capture_scratch_snapshot(compiled.temporary.path())?;
     let warm = WarmBuilds::default();
@@ -5697,9 +5703,16 @@ impl TemporaryWorkspace {
                     #[cfg(unix)]
                     let root_id = {
                         use std::os::unix::fs::MetadataExt;
-                        fs::symlink_metadata(&path)
-                            .ok()
-                            .map(|meta| (meta.dev(), meta.ino()))
+                        match fs::symlink_metadata(&path) {
+                            Ok(meta) => Some((meta.dev(), meta.ino())),
+                            Err(error) => {
+                                let _ = fs::remove_dir(&path);
+                                return Err(run_error(format!(
+                                    "could not inspect temporary workspace {}: {error}",
+                                    path.display()
+                                )));
+                            }
+                        }
                     };
                     return Ok(Self {
                         path: Some(path),
