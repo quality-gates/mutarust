@@ -3,6 +3,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 use std::env;
 use std::error::Error;
+use std::ffi::OsString;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -12,6 +13,8 @@ use syn::{Expr, Item, ItemMacro, ItemMod, Lit, Meta};
 
 thread_local! {
     static AST_CACHE: RefCell<HashMap<PathBuf, Option<Rc<syn::File>>>> = RefCell::new(HashMap::new());
+    static RUSTC_CFG_CACHE: RefCell<HashMap<(OsString, Option<PathBuf>), Option<BTreeSet<String>>>> = RefCell::new(HashMap::new());
+    static DISCOVERED_METADATA: RefCell<Vec<Metadata>> = const { RefCell::new(Vec::new()) };
 }
 
 fn parse_file_cached(path: &Path) -> Option<Rc<syn::File>> {
@@ -49,6 +52,14 @@ impl Error for SourceError {}
 /// of a package in the current Cargo workspace. An empty target list selects
 /// the current directory. The returned paths are absolute and sorted.
 pub fn find_rust_sources(targets: &[String]) -> Result<Vec<PathBuf>, SourceError> {
+    find_rust_sources_with_metadata(targets).map(|(sources, _)| sources)
+}
+
+pub(crate) fn find_rust_sources_with_metadata(
+    targets: &[String],
+) -> Result<(Vec<PathBuf>, Vec<Metadata>), SourceError> {
+    RUSTC_CFG_CACHE.with(|cache| cache.borrow_mut().clear());
+    DISCOVERED_METADATA.with(|cache| cache.borrow_mut().clear());
     let requested = default_targets(targets);
     let mut files = BTreeSet::new();
 
@@ -56,7 +67,8 @@ pub fn find_rust_sources(targets: &[String]) -> Result<Vec<PathBuf>, SourceError
         collect_target(target, &mut files)?;
     }
 
-    Ok(files.into_iter().collect())
+    let metadata = DISCOVERED_METADATA.with(|cache| std::mem::take(&mut *cache.borrow_mut()));
+    Ok((files.into_iter().collect(), metadata))
 }
 
 /// Resolves the target values to absolute seed directories.
@@ -238,32 +250,85 @@ fn cargo_metadata(
     directory: &Path,
     manifest_path: Option<&Path>,
 ) -> Result<Metadata, cargo_metadata::Error> {
-    let lockless = is_lockless_package(directory, manifest_path);
+    let no_deps = run_cargo_metadata(directory, manifest_path, true)?;
+    let metadata = if needs_full_feature_resolve(&no_deps) {
+        let lockless = is_lockless_package(directory, manifest_path);
+        let full = run_cargo_metadata(directory, manifest_path, false);
+        if lockless {
+            if let Ok(resolved) = &full {
+                remove_written_lock_file(resolved);
+            }
+        }
+        full.unwrap_or(no_deps)
+    } else {
+        no_deps
+    };
+    record_discovered_metadata(&metadata);
+    Ok(metadata)
+}
+
+fn run_cargo_metadata(
+    directory: &Path,
+    manifest_path: Option<&Path>,
+    no_deps: bool,
+) -> Result<Metadata, cargo_metadata::Error> {
     let mut command = MetadataCommand::new();
     command.current_dir(directory);
+    if no_deps {
+        command.no_deps();
+    }
     if let Some(manifest_path) = manifest_path {
         command.manifest_path(manifest_path);
     }
 
-    let metadata = command.exec().or_else(|error| {
+    command.exec().or_else(|error| {
         let host_target = cargo_host_target().ok_or(error)?;
         let mut fallback = MetadataCommand::new();
         fallback
             .current_dir(directory)
             .env("CARGO_BUILD_TARGET", host_target);
+        if no_deps {
+            fallback.no_deps();
+        }
         if let Some(manifest_path) = manifest_path {
             fallback.manifest_path(manifest_path);
         }
         fallback.exec()
-    });
+    })
+}
 
-    if lockless {
-        if let Ok(metadata) = &metadata {
-            remove_written_lock_file(metadata);
-        }
+fn needs_full_feature_resolve(metadata: &Metadata) -> bool {
+    if metadata.workspace_members.len() <= 1 {
+        return false;
     }
-
+    let member_names: BTreeSet<&str> = metadata
+        .packages
+        .iter()
+        .filter(|pkg| metadata.workspace_members.contains(&pkg.id))
+        .map(|pkg| pkg.name.as_str())
+        .collect();
     metadata
+        .packages
+        .iter()
+        .filter(|pkg| metadata.workspace_members.contains(&pkg.id))
+        .any(|pkg| {
+            pkg.dependencies.iter().any(|dep| {
+                member_names.contains(dep.name.as_str())
+                    && (!dep.features.is_empty() || !dep.uses_default_features)
+            })
+        })
+}
+
+fn record_discovered_metadata(metadata: &Metadata) {
+    DISCOVERED_METADATA.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if !cache
+            .iter()
+            .any(|existing| existing.workspace_root == metadata.workspace_root)
+        {
+            cache.push(metadata.clone());
+        }
+    });
 }
 
 /// Tells if a target package tree has no `Cargo.lock` file.
@@ -1141,13 +1206,20 @@ fn rustc_configurations_for(
     compiler: &std::ffi::OsStr,
     target: Option<&Path>,
 ) -> Option<BTreeSet<String>> {
-    let mut command = Command::new(compiler);
-    command.args(["--print", "cfg"]);
-    if let Some(target) = target {
-        command.arg("--target").arg(target);
-    }
-
-    command_configurations(&mut command)
+    let key = (compiler.to_os_string(), target.map(Path::to_path_buf));
+    RUSTC_CFG_CACHE.with(|cache| {
+        if let Some(cached) = cache.borrow().get(&key) {
+            return cached.clone();
+        }
+        let mut command = Command::new(compiler);
+        command.args(["--print", "cfg"]);
+        if let Some(target) = target {
+            command.arg("--target").arg(target);
+        }
+        let result = command_configurations(&mut command);
+        cache.borrow_mut().insert(key, result.clone());
+        result
+    })
 }
 
 fn custom_target_configurations(target: &Path) -> Option<BTreeSet<String>> {
@@ -2318,12 +2390,56 @@ fn inactive_package_sources(
 }
 
 fn active_package_features(metadata: &Metadata, package: &Package) -> BTreeSet<String> {
-    metadata
-        .resolve
-        .as_ref()
-        .and_then(|resolve| resolve.nodes.iter().find(|node| node.id == package.id))
-        .map(|node| node.features.iter().map(ToString::to_string).collect())
-        .unwrap_or_default()
+    if let Some(resolve) = metadata.resolve.as_ref() {
+        return resolve
+            .nodes
+            .iter()
+            .find(|node| node.id == package.id)
+            .map(|node| node.features.iter().map(ToString::to_string).collect())
+            .unwrap_or_default();
+    }
+    default_package_features(package)
+}
+
+fn default_package_features(package: &Package) -> BTreeSet<String> {
+    let mut active = BTreeSet::new();
+    if !package.features.contains_key("default") {
+        return active;
+    }
+    let optional_deps: BTreeSet<&str> = package
+        .dependencies
+        .iter()
+        .filter(|dep| dep.optional)
+        .map(|dep| dep.rename.as_deref().unwrap_or(dep.name.as_str()))
+        .collect();
+    let mut stack = vec!["default".to_owned()];
+    while let Some(feature) = stack.pop() {
+        if !active.insert(feature.clone()) {
+            continue;
+        }
+        let Some(entries) = package.features.get(&feature) else {
+            continue;
+        };
+        for entry in entries {
+            if let Some(next) = local_feature_target(entry, package, &optional_deps) {
+                stack.push(next);
+            }
+        }
+    }
+    active
+}
+
+fn local_feature_target(
+    entry: &str,
+    package: &Package,
+    optional_deps: &BTreeSet<&str>,
+) -> Option<String> {
+    if entry.starts_with("dep:") {
+        return None;
+    }
+    let name = entry.split('/').next().unwrap_or(entry);
+    let name = name.strip_suffix('?').unwrap_or(name);
+    (package.features.contains_key(name) || optional_deps.contains(name)).then(|| name.to_owned())
 }
 
 fn is_active_target(target: &cargo_metadata::Target, active_features: &BTreeSet<String>) -> bool {

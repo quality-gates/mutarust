@@ -84,8 +84,9 @@ impl SourceFilters {
         source: &Path,
         text: &str,
         parsed: Option<&syn::File>,
+        line_starts: Option<&[usize]>,
     ) -> Result<SourceFilter, String> {
-        build_source_filter(self, source, text, parsed)
+        build_source_filter(self, source, text, parsed, line_starts)
     }
 
     /// Returns whether a source path is outside all excluded directory prefixes.
@@ -137,19 +138,28 @@ fn build_source_filter(
     source: &Path,
     text: &str,
     parsed: Option<&syn::File>,
+    line_starts: Option<&[usize]>,
 ) -> Result<SourceFilter, String> {
-    let line_index = LineIndex::new(text);
-    let functions = match parsed {
-        Some(syntax) => collect_functions(syntax),
-        None => {
-            let syntax = syn::parse_file(text).map_err(|error| {
-                format!(
-                    "could not parse source filters for {}: {error}",
-                    source.display()
-                )
-            })?;
-            collect_functions(&syntax)
+    let line_index = match line_starts {
+        Some(starts) => LineIndex::from_starts(text, starts),
+        None => LineIndex::new(text),
+    };
+    let needs_functions = filters.function_match.is_some() || text.contains("mutator-disable-func");
+    let functions = if needs_functions {
+        match parsed {
+            Some(syntax) => collect_functions(syntax),
+            None => {
+                let syntax = syn::parse_file(text).map_err(|error| {
+                    format!(
+                        "could not parse source filters for {}: {error}",
+                        source.display()
+                    )
+                })?;
+                collect_functions(&syntax)
+            }
         }
+    } else {
+        Vec::new()
     };
     let function_matcher = FunctionMatcher::new(filters, functions);
     let suppression = Suppression::new(
@@ -495,6 +505,9 @@ pub(crate) fn contains_range(container: &Range<usize>, candidate: &Range<usize>)
 }
 
 pub(crate) fn matching_lines(text: &str, patterns: &[Regex]) -> BTreeSet<usize> {
+    if patterns.is_empty() {
+        return BTreeSet::new();
+    }
     text.lines()
         .enumerate()
         .filter_map(|(index, line)| {
@@ -519,6 +532,20 @@ impl LineIndex {
                 .filter_map(|(index, byte)| (byte == b'\n').then_some(index + 1)),
         );
         Self { starts }
+    }
+
+    pub(crate) fn from_starts(text: &str, starts: &[usize]) -> Self {
+        let mut copy = if starts.is_empty() {
+            vec![0]
+        } else {
+            let mut copy = Vec::with_capacity(starts.len() + usize::from(text.ends_with('\n')));
+            copy.extend_from_slice(starts);
+            copy
+        };
+        if text.ends_with('\n') && copy.last().copied() != Some(text.len()) {
+            copy.push(text.len());
+        }
+        Self { starts: copy }
     }
 
     pub(crate) fn line_at(&self, offset: usize) -> usize {
@@ -697,7 +724,7 @@ mod tests {
             skip_with_cfg,
         )
         .expect("source filters must accept associated item policies")
-        .for_source(Path::new("associated.rs"), text, Some(&syntax))
+        .for_source(Path::new("associated.rs"), text, Some(&syntax), None)
         .expect("associated item fixture must build source filters")
     }
 
@@ -768,7 +795,7 @@ mod tests {
             "pub fn add(left: i32, right: i32) -> i32 { left + right }\n",
         );
         let filter = filters
-            .for_source(Path::new("doc.rs"), text, None)
+            .for_source(Path::new("doc.rs"), text, None, None)
             .expect("function annotation after a doc comment must not stop the run");
         let range = plus_range(text);
         assert!(
@@ -791,7 +818,7 @@ mod tests {
             "pub fn add(left: i32, right: i32) -> i32 { left + right }\n",
         );
         let filter = filters
-            .for_source(Path::new("doc.rs"), text, None)
+            .for_source(Path::new("doc.rs"), text, None, None)
             .expect("function annotation above a doc comment must parse");
         assert!(
             !filter.allows_mutation("arithmetic/base", &plus_range(text)),
@@ -809,7 +836,7 @@ mod tests {
             "pub fn add(left: i32, right: i32) -> i32 { left + right }\n",
         );
         let error = filters
-            .for_source(Path::new("doc.rs"), text, None)
+            .for_source(Path::new("doc.rs"), text, None, None)
             .err()
             .expect("a function annotation that is not next to a function must fail");
         assert!(
@@ -829,7 +856,7 @@ mod tests {
         let text =
             "// mutator-disable-next-line conditional/bool-literal\nconst VALUE: bool = true;\n";
         let filter = filters
-            .for_source(Path::new("selection.rs"), text, None)
+            .for_source(Path::new("selection.rs"), text, None, None)
             .expect("selected annotation must parse");
         let start = text.find("true").expect("fixture must contain true");
         let range = start..start + "true".len();

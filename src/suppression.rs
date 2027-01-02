@@ -20,6 +20,12 @@ impl Suppression {
         known_mutators: &BTreeSet<String>,
         function_matcher: &FunctionMatcher,
     ) -> Result<Self, String> {
+        if !text.contains("mutator-disable-") {
+            return Ok(Self {
+                disabled_functions: FunctionDisables::default(),
+                disabled_lines: BTreeMap::new(),
+            });
+        }
         let mut disabled_functions = FunctionDisables::default();
         let mut disabled_lines = BTreeMap::new();
         for comment in line_comments(text, line_index) {

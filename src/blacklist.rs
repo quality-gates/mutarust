@@ -31,8 +31,8 @@ impl Blacklist {
 pub struct MutationChecksum(String);
 
 impl MutationChecksum {
-    pub(crate) fn from_changed_lines(lines: String) -> Self {
-        Self(format!("{:x}", md5::compute(lines)))
+    pub(crate) fn from_digest(digest: md5::Digest) -> Self {
+        Self(crate::evidence::encode_md5_hex(digest))
     }
 
     /// Return the checksum as a string.

@@ -1,10 +1,9 @@
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::env;
 use std::fmt;
 use std::fs;
 use std::io::{self, Write};
 use std::num::NonZeroUsize;
-use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -19,8 +18,11 @@ use std::sync::atomic::AtomicBool;
 
 use crate::blacklist::Blacklist;
 use crate::coverage::{CoverageMap, PerTestCoverageMap, TestIdentity, TestTarget, parse_lcov};
-use crate::discovery::target_seed_directories;
-use crate::evidence::{MutationEvidence, StableMutantId, mutation_evidence_internal};
+use crate::discovery::{find_rust_sources_with_metadata, target_seed_directories};
+use crate::evidence::{
+    EvidencePlanInput, MutationEvidence, SourceLines, StableMutantId, plan_candidate_evidence,
+    portable_path_str,
+};
 use crate::filter::{SourceFilter, SourceFilters};
 use crate::git::ChangedLines;
 use crate::progress::{ProgressCounters, ProgressMonitor};
@@ -29,7 +31,7 @@ use crate::schemata::{
     parse_cargo_json_messages, prune_from_errors, rewrite_source, workspace_has_doctests,
 };
 use crate::workspace_snapshot::WorkspaceSnapshot;
-use crate::{Mutation, Mutator, Registry, SourceError, find_rust_sources};
+use crate::{Mutation, Mutator, Registry, SourceError};
 
 static NEXT_TEMPORARY_WORKSPACE: AtomicU64 = AtomicU64::new(0);
 static MUTATION_RUN_LOCK: Mutex<()> = Mutex::new(());
@@ -2517,7 +2519,8 @@ fn mutation_plan(
     changed_lines: Option<&ChangedLines>,
     blacklist: &mut Blacklist,
 ) -> Result<MutationPlan, RunError> {
-    let sources = find_rust_sources(targets).map_err(source_error)?;
+    let (sources, discovered_metadata) =
+        find_rust_sources_with_metadata(targets).map_err(source_error)?;
     if sources.is_empty() {
         return Err(run_error(
             "could not find any suitable Rust production source files",
@@ -2525,7 +2528,10 @@ fn mutation_plan(
     }
     let mut workspaces = Vec::new();
     let mut candidates = Vec::new();
-    let mut metadata_cache = Vec::new();
+    let mut metadata_cache: Vec<CachedMetadata> = discovered_metadata
+        .into_iter()
+        .map(CachedMetadata::new)
+        .collect();
     let mut workspace_cache = Vec::new();
     for source in sources {
         let source = fs::canonicalize(&source).map_err(|error| {
@@ -2543,19 +2549,31 @@ fn mutation_plan(
         }
         let text = fs::read_to_string(&source)
             .map_err(|error| run_error(format!("could not read {}: {error}", source.display())))?;
+        let lines: Vec<&str> = text.split_inclusive('\n').collect();
+        let starts = crate::evidence::line_starts(&lines);
         let parsed = syn::parse_file(&text).ok();
         let source_filter = filters
-            .for_source(&source, &text, parsed.as_ref())
+            .for_source(&source, &text, parsed.as_ref(), Some(&starts))
             .map_err(run_error)?;
         if source_filter.skips_source() {
             continue;
         }
-        let lines: Vec<&str> = text.split_inclusive('\n').collect();
-        let starts = crate::evidence::line_starts(&lines);
+        let source_rel = source
+            .strip_prefix(&workspace.source_root)
+            .map(Path::to_path_buf)
+            .map_err(|_| {
+                run_error(format!(
+                    "path is outside the stable source root: {}",
+                    source.display()
+                ))
+            })?;
+        let source_name = portable_path_str(&source_rel);
         workspaces.push(workspace.clone());
         let scope = CandidateScope {
             workspace: &workspace,
             source: &source,
+            source_rel: &source_rel,
+            source_name: &source_name,
             text: &text,
             lines: &lines,
             line_starts: &starts,
@@ -2563,38 +2581,96 @@ fn mutation_plan(
             parsed: parsed.as_ref(),
             changed_lines,
         };
+        let before_file = candidates.len();
         add_source_candidates(&mut candidates, registry, &scope, blacklist)?;
+        deduplicate_file_candidates(&mut candidates, before_file);
     }
-    deduplicate_candidates(&mut candidates);
     Ok(MutationPlan {
         workspaces,
         candidates,
     })
 }
 
-fn deduplicate_candidates(candidates: &mut Vec<MutationCandidate>) {
-    let mut seen = BTreeSet::new();
-    candidates.retain(|candidate| {
-        let (range, replacement) = candidate.mutation.identity();
-        seen.insert((
-            candidate.source.clone(),
-            range.start,
-            range.end,
-            replacement.to_owned(),
-        ))
-    });
+fn deduplicate_file_candidates(candidates: &mut Vec<MutationCandidate>, start_index: usize) {
+    let mut seen = HashSet::<(usize, usize, String)>::with_capacity(
+        candidates.len().saturating_sub(start_index),
+    );
+    let end = candidates.len();
+    let mut write = start_index;
+    for read in start_index..end {
+        let (range, replacement) = candidates[read].mutation.identity();
+        if seen.insert((range.start, range.end, replacement.to_owned())) {
+            if write != read {
+                candidates.swap(write, read);
+            }
+            write += 1;
+        }
+    }
+    candidates.truncate(write);
+}
+
+struct CachedMetadata {
+    metadata: Metadata,
+    package_roots: Vec<(PathBuf, usize, usize)>,
+}
+
+impl CachedMetadata {
+    fn new(metadata: Metadata) -> Self {
+        let mut package_roots = Vec::new();
+        for (pkg_index, package) in metadata.packages.iter().enumerate() {
+            for target in &package.targets {
+                let Some(parent) = target.src_path.parent() else {
+                    continue;
+                };
+                if let Ok(canonical) = fs::canonicalize(parent.as_std_path()) {
+                    let depth = canonical.components().count();
+                    package_roots.push((canonical, depth, pkg_index));
+                }
+            }
+        }
+        Self {
+            metadata,
+            package_roots,
+        }
+    }
+
+    fn package_for(&self, source: &Path) -> Result<CargoPackage, RunError> {
+        let pkg_index = self
+            .package_roots
+            .iter()
+            .filter(|(root, _, _)| source.starts_with(root))
+            .max_by_key(|(_, depth, _)| *depth)
+            .map(|(_, _, pkg_index)| *pkg_index)
+            .ok_or_else(|| {
+                run_error(format!(
+                    "could not find the Cargo package that owns {}",
+                    source.display()
+                ))
+            })?;
+        let package = &self.metadata.packages[pkg_index];
+        let manifest = fs::canonicalize(package.manifest_path.as_std_path()).map_err(|error| {
+            run_error(format!(
+                "could not resolve {}: {error}",
+                package.manifest_path
+            ))
+        })?;
+        Ok(CargoPackage {
+            manifest,
+            name: package.name.to_string(),
+        })
+    }
 }
 
 fn workspace_for(
     source: &Path,
-    metadata_cache: &mut Vec<Metadata>,
+    metadata_cache: &mut Vec<CachedMetadata>,
     workspace_cache: &mut Vec<Arc<Workspace>>,
 ) -> Result<Arc<Workspace>, RunError> {
-    let metadata = if let Some(metadata) = metadata_cache
+    let cached = if let Some(cached) = metadata_cache
         .iter()
-        .find(|metadata| package_for(metadata, source).is_ok())
+        .find(|cached| cached.package_for(source).is_ok())
     {
-        metadata
+        cached
     } else {
         let directory = source.parent().ok_or_else(|| {
             run_error(format!(
@@ -2608,18 +2684,18 @@ fn workspace_for(
             })?;
             metadata_for_directory(&current, source)
         })?;
-        metadata_cache.push(metadata);
+        metadata_cache.push(CachedMetadata::new(metadata));
         metadata_cache
             .last()
             .expect("metadata cache must contain the inserted value")
     };
-    let package = package_for(metadata, source)?;
+    let package = cached.package_for(source)?;
     if let Some(workspace) = workspace_cache.iter().find(|workspace| {
         workspace.manifest == package.manifest && source.starts_with(&workspace.root)
     }) {
         return Ok(workspace.clone());
     }
-    let workspace = Arc::new(workspace_from_metadata(source, metadata, package)?);
+    let workspace = Arc::new(workspace_from_metadata(source, &cached.metadata, package)?);
     workspace_cache.push(workspace.clone());
     Ok(workspace)
 }
@@ -2738,40 +2814,6 @@ fn metadata_for_directory(directory: &Path, source: &Path) -> Result<Metadata, R
                 source.display()
             ))
         })
-}
-
-fn package_for(metadata: &Metadata, source: &Path) -> Result<CargoPackage, RunError> {
-    let package = metadata
-        .packages
-        .iter()
-        .filter_map(|package| {
-            let source_root = package
-                .targets
-                .iter()
-                .filter_map(|target| target.src_path.parent())
-                .filter_map(|path| fs::canonicalize(path.as_std_path()).ok())
-                .filter(|path| source.starts_with(path))
-                .max_by_key(|path| path.components().count())?;
-            Some((source_root, package))
-        })
-        .max_by_key(|(source_root, _)| source_root.components().count())
-        .map(|(_, package)| package)
-        .ok_or_else(|| {
-            run_error(format!(
-                "could not find the Cargo package that owns {}",
-                source.display()
-            ))
-        })?;
-    let manifest = fs::canonicalize(package.manifest_path.as_std_path()).map_err(|error| {
-        run_error(format!(
-            "could not resolve {}: {error}",
-            package.manifest_path
-        ))
-    })?;
-    Ok(CargoPackage {
-        manifest,
-        name: package.name.to_string(),
-    })
 }
 
 struct CargoPackage {
@@ -3303,6 +3345,8 @@ fn source_error(error: SourceError) -> RunError {
 struct CandidateScope<'a> {
     workspace: &'a Arc<Workspace>,
     source: &'a Path,
+    source_rel: &'a Path,
+    source_name: &'a str,
     text: &'a str,
     lines: &'a [&'a str],
     line_starts: &'a [usize],
@@ -3351,41 +3395,38 @@ fn add_mutator_candidates(
     } else {
         mutator.mutations(scope.text)
     };
-    let mut seen_stable_ids = BTreeSet::new();
+    let mut seen_stable_ids = HashSet::<[u8; 16]>::with_capacity(mutations.len());
     for mutation in mutations {
         let (range, replacement) = mutation.identity();
-        // A mutant whose applied text equals the source text is no mutation.
         if scope.text.get(range.clone()) == Some(replacement) {
             continue;
         }
-        if !syntax_is_guaranteed {
-            let Some(changed_source) = mutation.apply(scope.text) else {
-                continue;
-            };
-            if syn::parse_file(&changed_source).is_err() {
-                continue;
-            }
-        }
-        let base_evidence = mutation_evidence_at(scope, name, &mutation, None)?;
-        // Keep the established ID for unique evidence. Add the source range
-        // when repeated evidence needs a location-specific identity.
-        let location = (!seen_stable_ids.insert(base_evidence.stable_id.as_str().to_owned()))
-            .then_some(range.clone());
-        if !scope.filter.allows_mutation(name, &range) {
+        if !syntax_is_guaranteed && !custom_mutation_has_valid_syntax(&mutation, scope.text) {
             continue;
         }
-        let evidence = location.as_ref().map_or(Ok(base_evidence), |location| {
-            mutation_evidence_at(scope, name, &mutation, Some(location))
-        })?;
-        if scope
-            .changed_lines
-            .is_some_and(|lines| !lines.includes(scope.source, evidence.line))
-        {
+        let allowed_by_filter = scope.filter.allows_mutation(name, &range);
+        let input = EvidencePlanInput {
+            source_rel: scope.source_rel,
+            source_name: scope.source_name,
+            mutator: name,
+            mutation: &mutation,
+            text: scope.text,
+            source_lines: SourceLines {
+                lines: scope.lines,
+                starts: scope.line_starts,
+            },
+        };
+        let Some(evidence) =
+            plan_candidate_evidence(&input, &mut seen_stable_ids, |line, checksum| {
+                allowed_by_filter
+                    && scope
+                        .changed_lines
+                        .is_none_or(|lines| lines.includes(scope.source, line))
+                    && !blacklist.contains(checksum)
+            })
+        else {
             continue;
-        }
-        if blacklist.contains(&evidence.blacklist_checksum) {
-            continue;
-        }
+        };
         candidates.push(MutationCandidate {
             workspace: scope.workspace.clone(),
             source: scope.source.to_path_buf(),
@@ -3398,25 +3439,10 @@ fn add_mutator_candidates(
     Ok(())
 }
 
-fn mutation_evidence_at(
-    scope: &CandidateScope<'_>,
-    name: &str,
-    mutation: &Mutation,
-    location: Option<&Range<usize>>,
-) -> Result<MutationEvidence, RunError> {
-    mutation_evidence_internal(
-        &scope.workspace.source_root,
-        scope.source,
-        name,
-        mutation,
-        scope.text,
-        crate::evidence::SourceLines {
-            lines: scope.lines,
-            starts: scope.line_starts,
-        },
-        location,
-    )
-    .map_err(run_error)
+fn custom_mutation_has_valid_syntax(mutation: &Mutation, text: &str) -> bool {
+    mutation
+        .apply(text)
+        .is_some_and(|changed| syn::parse_file(&changed).is_ok())
 }
 
 fn test_candidate(
