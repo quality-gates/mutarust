@@ -24,6 +24,10 @@ use crate::evidence::{MutationEvidence, StableMutantId, mutation_evidence_intern
 use crate::filter::{SourceFilter, SourceFilters};
 use crate::git::ChangedLines;
 use crate::progress::{ProgressCounters, ProgressMonitor};
+use crate::schemata::{
+    ACTIVE_MUTANT_VARIABLE, CompiledTestExecutable, RewrittenSource, SourceEdit,
+    parse_cargo_json_messages, prune_from_errors, rewrite_source, workspace_has_doctests,
+};
 use crate::workspace_snapshot::WorkspaceSnapshot;
 use crate::{Mutation, Mutator, Registry, SourceError, find_rust_sources};
 
@@ -254,6 +258,8 @@ pub struct TestExecution {
     cargo_flags: Vec<String>,
     /// Caps `cargo` parallel jobs for each mutation worker.
     build_jobs: Option<NonZeroUsize>,
+    /// Matches the schemata test profile so warm fallback builds reuse dependencies.
+    fast_profile: bool,
 }
 
 impl TestExecution {
@@ -266,6 +272,7 @@ impl TestExecution {
             debug: false,
             cargo_flags: Vec::new(),
             build_jobs: None,
+            fast_profile: false,
         }
     }
 
@@ -283,6 +290,7 @@ impl TestExecution {
             debug,
             cargo_flags,
             build_jobs: None,
+            fast_profile: false,
         }
     }
 
@@ -300,6 +308,7 @@ impl TestExecution {
             debug,
             cargo_flags: Vec::new(),
             build_jobs: None,
+            fast_profile: false,
         })
     }
 
@@ -633,27 +642,33 @@ pub fn run_mutation_tests_with_controls(
     let early_budget = adaptive_timeout(timeout, controls.timeout_coefficient, timeout);
     let coverage = collect_coverage(&plan.workspaces, early_budget, execution, controls)?;
     apply_coverage_selection(&mut plan.candidates, &coverage);
-    let (timeout, warm) = if controls.no_exec || !execution.uses_cargo() {
-        (timeout, WarmBuilds::default())
-    } else {
-        let clean = test_clean_workspaces(&plan.workspaces, early_budget, execution)?;
-        (
-            adaptive_timeout(timeout, controls.timeout_coefficient, clean.duration),
-            clean.warm,
-        )
-    };
     let counters = Arc::new(ProgressCounters::new());
     let monitor = controls
         .progress
         .then(|| ProgressMonitor::start(Arc::clone(&counters)));
-    let results = test_candidates(
-        plan.candidates,
-        timeout,
-        execution,
-        controls,
-        &counters,
-        &warm,
-    )?;
+    let results =
+        match try_run_with_schemata(plan, timeout, early_budget, execution, controls, &counters)? {
+            SchemataRunOutcome::Done(results) => results,
+            SchemataRunOutcome::Fallback(plan) => {
+                let (timeout, warm) = if controls.no_exec || !execution.uses_cargo() {
+                    (timeout, WarmBuilds::default())
+                } else {
+                    let clean = test_clean_workspaces(&plan.workspaces, early_budget, execution)?;
+                    (
+                        adaptive_timeout(timeout, controls.timeout_coefficient, clean.duration),
+                        clean.warm,
+                    )
+                };
+                test_candidates(
+                    plan.candidates,
+                    timeout,
+                    execution,
+                    controls,
+                    &counters,
+                    &warm,
+                )?
+            }
+        };
     drop(monitor);
     Ok(MutationRun {
         results,
@@ -1267,6 +1282,964 @@ fn record_worker_error(first_error: &mut Option<RunError>, error: RunError) {
 fn results_in_plan_order(mut results: Vec<IndexedResult>) -> Vec<MutationResult> {
     results.sort_by_key(|result| result.index);
     results.into_iter().map(|result| result.result).collect()
+}
+
+enum SchemataRunOutcome {
+    Done(Vec<MutationResult>),
+    Fallback(MutationPlan),
+}
+
+struct SchemataFlags {
+    build_flags: Vec<String>,
+    libtest_args: Vec<String>,
+    skips_doctests: bool,
+}
+
+struct CompiledSchemata {
+    temporary: TemporaryWorkspace,
+    workspace: Arc<Workspace>,
+    copied_workspace: PathBuf,
+    package_directory: PathBuf,
+    executables: Vec<CompiledTestExecutable>,
+    originals: BTreeMap<PathBuf, String>,
+    included_ids: BTreeSet<u32>,
+    snapshot: WorkspaceSnapshot,
+}
+
+fn try_run_with_schemata(
+    plan: MutationPlan,
+    timeout: Duration,
+    early_budget: Duration,
+    execution: &TestExecution,
+    controls: &ExecutionControls,
+    counters: &Arc<ProgressCounters>,
+) -> Result<SchemataRunOutcome, RunError> {
+    let Some(flags) = schemata_eligible_flags(&plan, execution, controls) else {
+        return Ok(SchemataRunOutcome::Fallback(plan));
+    };
+    let Some((mut compiled, clean_duration)) =
+        build_and_verify_schemata(&plan.candidates, &flags, early_budget, execution)?
+    else {
+        return Ok(SchemataRunOutcome::Fallback(plan));
+    };
+    let mutant_timeout = adaptive_timeout(timeout, controls.timeout_coefficient, clean_duration);
+    let results = finish_schemata_run(
+        plan,
+        &mut compiled,
+        &flags,
+        mutant_timeout,
+        execution,
+        controls,
+        counters,
+    )?;
+    Ok(SchemataRunOutcome::Done(results))
+}
+
+fn schemata_eligible_flags(
+    plan: &MutationPlan,
+    execution: &TestExecution,
+    controls: &ExecutionControls,
+) -> Option<SchemataFlags> {
+    if !execution.uses_cargo() || controls.no_exec || controls.keep_temporary {
+        return None;
+    }
+    let flags = parse_schemata_flags(&execution.cargo_flags)?;
+    let covered_count = plan
+        .candidates
+        .iter()
+        .filter(|candidate| candidate.test_selection != CandidateTestSelection::NotCovered)
+        .count();
+    if covered_count < 2 {
+        return None;
+    }
+    let first = &plan.candidates[0].workspace;
+    let same_scope = plan.candidates.iter().all(|candidate| {
+        if execution.recursive {
+            candidate.workspace.root == first.root
+        } else {
+            candidate.workspace.manifest == first.manifest
+        }
+    });
+    if !same_scope {
+        return None;
+    }
+    if !flags.skips_doctests && workspace_has_doctests(&first.root, &first.excluded_copy_roots) {
+        return None;
+    }
+    Some(flags)
+}
+
+fn parse_schemata_flags(cargo_flags: &[String]) -> Option<SchemataFlags> {
+    let split = cargo_flags.iter().position(|flag| flag == "--");
+    let build_flags = match split {
+        Some(index) => cargo_flags[..index].to_vec(),
+        None => cargo_flags.to_vec(),
+    };
+    let libtest_args = match split {
+        Some(index) => cargo_flags[index + 1..].to_vec(),
+        None => Vec::new(),
+    };
+    if build_flags
+        .iter()
+        .any(|flag| is_unsupported_schemata_flag(flag))
+    {
+        return None;
+    }
+    let skips_doctests = build_flags.iter().any(|flag| flag_skips_doctests(flag));
+    Some(SchemataFlags {
+        build_flags,
+        libtest_args,
+        skips_doctests,
+    })
+}
+
+fn is_unsupported_schemata_flag(flag: &str) -> bool {
+    matches!(flag, "--doc" | "--no-run" | "--message-format")
+        || flag.starts_with("--message-format=")
+}
+
+fn flag_skips_doctests(flag: &str) -> bool {
+    const EXACT: &[&str] = &[
+        "--lib",
+        "--bins",
+        "--bin",
+        "--tests",
+        "--test",
+        "--examples",
+        "--example",
+        "--benches",
+        "--bench",
+    ];
+    const PREFIXES: &[&str] = &["--bin=", "--test=", "--example=", "--bench="];
+    EXACT.contains(&flag) || PREFIXES.iter().any(|prefix| flag.starts_with(prefix))
+}
+
+fn apply_fast_test_profile(command: &mut Command) {
+    let cpus = thread::available_parallelism()
+        .map(NonZeroUsize::get)
+        .unwrap_or(1);
+    let cgu = if cpus <= 1 { 1 } else { cpus.min(4) };
+    command
+        .env("CARGO_PROFILE_TEST_CODEGEN_UNITS", cgu.to_string())
+        .env("CARGO_PROFILE_TEST_DEBUG", "0")
+        .env("CARGO_INCREMENTAL", "0");
+}
+
+fn build_and_verify_schemata(
+    candidates: &[MutationCandidate],
+    flags: &SchemataFlags,
+    early_budget: Duration,
+    execution: &TestExecution,
+) -> Result<Option<(CompiledSchemata, Duration)>, RunError> {
+    let Some(mut compiled) =
+        compile_schemata_with_pruning(candidates, flags, early_budget, execution)?
+    else {
+        return Ok(None);
+    };
+    let started = Instant::now();
+    let proof = run_schemata_executables(
+        &compiled.executables,
+        &compiled.package_directory,
+        &flags.libtest_args,
+        None,
+        &CandidateTestSelection::FullSuite,
+        early_budget,
+    )?;
+    let clean_duration = started.elapsed();
+    compiled.snapshot.restore(None).map_err(run_error)?;
+    match proof {
+        SchemataExecOutcome::Escaped => Ok(Some((compiled, clean_duration))),
+        SchemataExecOutcome::Killed
+        | SchemataExecOutcome::TimedOut
+        | SchemataExecOutcome::Unsupported => Ok(None),
+    }
+}
+
+fn compile_schemata_with_pruning(
+    candidates: &[MutationCandidate],
+    flags: &SchemataFlags,
+    timeout: Duration,
+    execution: &TestExecution,
+) -> Result<Option<CompiledSchemata>, RunError> {
+    let workspace = candidates[0].workspace.clone();
+    let temporary = TemporaryWorkspace::create()?;
+    let copied_workspace = copy_workspace(&workspace, temporary.path())?;
+    let package_directory = copied_package_directory(&workspace, temporary.path())?;
+    let edits_by_source = collect_schemata_edits(candidates);
+    let originals = read_schemata_originals(&edits_by_source)?;
+    let mut excluded_ids = BTreeSet::new();
+    let mut rewritten_map = rewrite_all_schemata_files(
+        &workspace,
+        temporary.path(),
+        &edits_by_source,
+        &originals,
+        &mut excluded_ids,
+    )?;
+    for _ in 0..4 {
+        let included_ids = collect_included_ids(&rewritten_map);
+        if included_ids.is_empty() {
+            return Ok(None);
+        }
+        let outcome = run_schemata_cargo_build(
+            temporary.path(),
+            &copied_workspace,
+            &workspace,
+            flags,
+            timeout,
+            execution,
+        )?;
+        match outcome {
+            SchemataBuildOutcome::Compiled(executables) => {
+                if executables.is_empty() {
+                    return Ok(None);
+                }
+                let snapshot = capture_scratch_snapshot(temporary.path())?;
+                return Ok(Some(CompiledSchemata {
+                    temporary,
+                    workspace,
+                    copied_workspace,
+                    package_directory,
+                    executables,
+                    originals,
+                    included_ids,
+                    snapshot,
+                }));
+            }
+            SchemataBuildOutcome::Failed(error_spans) => {
+                let pruned = prune_from_errors(&rewritten_map, &copied_workspace, &error_spans);
+                let added = apply_prune_exclusions(&pruned, &rewritten_map, &mut excluded_ids);
+                if !added {
+                    return Ok(None);
+                }
+                rewritten_map = rewrite_all_schemata_files(
+                    &workspace,
+                    temporary.path(),
+                    &edits_by_source,
+                    &originals,
+                    &mut excluded_ids,
+                )?;
+            }
+            SchemataBuildOutcome::TimedOut => return Ok(None),
+        }
+    }
+    Ok(None)
+}
+
+fn copied_package_directory(workspace: &Workspace, temporary: &Path) -> Result<PathBuf, RunError> {
+    let manifest = copied_path(workspace, temporary, &workspace.manifest)?;
+    manifest
+        .parent()
+        .map(Path::to_path_buf)
+        .ok_or_else(|| run_error("manifest has no parent directory"))
+}
+
+fn collect_schemata_edits(candidates: &[MutationCandidate]) -> BTreeMap<PathBuf, Vec<SourceEdit>> {
+    let mut grouped = BTreeMap::<PathBuf, Vec<SourceEdit>>::new();
+    for (index, candidate) in candidates.iter().enumerate() {
+        if candidate.test_selection == CandidateTestSelection::NotCovered {
+            continue;
+        }
+        let (range, replacement) = candidate.mutation.identity();
+        grouped
+            .entry(candidate.source.clone())
+            .or_default()
+            .push(SourceEdit {
+                id: index as u32,
+                range,
+                replacement: replacement.to_owned(),
+            });
+    }
+    grouped
+}
+
+fn read_schemata_originals(
+    edits_by_source: &BTreeMap<PathBuf, Vec<SourceEdit>>,
+) -> Result<BTreeMap<PathBuf, String>, RunError> {
+    let mut originals = BTreeMap::new();
+    for path in edits_by_source.keys() {
+        let text = fs::read_to_string(path)
+            .map_err(|error| run_error(format!("could not read {}: {error}", path.display())))?;
+        originals.insert(path.clone(), text);
+    }
+    Ok(originals)
+}
+
+fn rewrite_all_schemata_files(
+    workspace: &Workspace,
+    temporary: &Path,
+    edits_by_source: &BTreeMap<PathBuf, Vec<SourceEdit>>,
+    originals: &BTreeMap<PathBuf, String>,
+    excluded_ids: &mut BTreeSet<u32>,
+) -> Result<BTreeMap<PathBuf, RewrittenSource>, RunError> {
+    let mut rewritten_map = BTreeMap::new();
+    for (path, edits) in edits_by_source {
+        let original = &originals[path];
+        let active: Vec<SourceEdit> = edits
+            .iter()
+            .filter(|edit| !excluded_ids.contains(&edit.id))
+            .map(|edit| SourceEdit {
+                id: edit.id,
+                range: edit.range.clone(),
+                replacement: edit.replacement.clone(),
+            })
+            .collect();
+        let copied = copied_path(workspace, temporary, path)?;
+        if active.is_empty() {
+            fs::write(&copied, original.as_bytes()).map_err(|error| {
+                run_error(format!("could not restore {}: {error}", copied.display()))
+            })?;
+            continue;
+        }
+        let rewritten = rewrite_source(original, &active);
+        excluded_ids.extend(rewritten.excluded.iter().copied());
+        let contents = if rewritten.included.is_empty() {
+            original.as_bytes()
+        } else {
+            rewritten.text.as_bytes()
+        };
+        fs::write(&copied, contents)
+            .map_err(|error| run_error(format!("could not write {}: {error}", copied.display())))?;
+        if !rewritten.included.is_empty() {
+            rewritten_map.insert(copied, rewritten);
+        }
+    }
+    Ok(rewritten_map)
+}
+
+fn collect_included_ids(rewritten_map: &BTreeMap<PathBuf, RewrittenSource>) -> BTreeSet<u32> {
+    let mut ids = BTreeSet::new();
+    for rewritten in rewritten_map.values() {
+        ids.extend(rewritten.included.iter().copied());
+    }
+    ids
+}
+
+fn apply_prune_exclusions(
+    pruned: &crate::schemata::PruneResult,
+    rewritten_map: &BTreeMap<PathBuf, RewrittenSource>,
+    excluded_ids: &mut BTreeSet<u32>,
+) -> bool {
+    let before = excluded_ids.len();
+    excluded_ids.extend(pruned.pruned_ids.iter().copied());
+    for file in &pruned.unmapped_files {
+        if let Some(rewritten) = rewritten_map.get(file) {
+            excluded_ids.extend(rewritten.included.iter().copied());
+        }
+    }
+    excluded_ids.len() > before
+}
+
+enum SchemataBuildOutcome {
+    Compiled(Vec<CompiledTestExecutable>),
+    Failed(Vec<crate::schemata::CompilerErrorSpan>),
+    TimedOut,
+}
+
+fn run_schemata_cargo_build(
+    temporary: &Path,
+    copied_workspace: &Path,
+    workspace: &Workspace,
+    flags: &SchemataFlags,
+    timeout: Duration,
+    execution: &TestExecution,
+) -> Result<SchemataBuildOutcome, RunError> {
+    let manifest = copied_path(workspace, temporary, &workspace.manifest)?;
+    let messages_path = temporary.join("cargo-messages");
+    let stderr_path = temporary.join("cargo-stderr");
+    let messages_file = fs::File::create(&messages_path).map_err(|error| {
+        run_error(format!(
+            "could not create Cargo message file {}: {error}",
+            messages_path.display()
+        ))
+    })?;
+    let stderr_file = fs::File::create(&stderr_path).map_err(|error| {
+        run_error(format!(
+            "could not create Cargo diagnostic file {}: {error}",
+            stderr_path.display()
+        ))
+    })?;
+    let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let mut command = Command::new(cargo);
+    command
+        .args([
+            "test",
+            "--no-run",
+            "--message-format=json",
+            "--manifest-path",
+        ])
+        .arg(manifest)
+        .args(["--target-dir"])
+        .arg(temporary.join("target"))
+        .current_dir(copied_workspace)
+        .env_remove("CARGO_TARGET_DIR")
+        .stdout(Stdio::from(messages_file))
+        .stderr(Stdio::from(stderr_file));
+    apply_fast_test_profile(&mut command);
+    if let Some(cargo_home) = &workspace.cargo_home {
+        command.env("CARGO_HOME", copied_path(workspace, temporary, cargo_home)?);
+    }
+    if execution.recursive {
+        command.arg("--workspace");
+    }
+    command.args(&flags.build_flags);
+    stop_if_interrupted()?;
+    configure_process_group(&mut command);
+    let mut child = ProcessChild::new(
+        command
+            .spawn()
+            .map_err(|error| run_error(format!("could not run cargo test: {error}")))?,
+    );
+    match wait_for_process(&mut child, timeout)? {
+        ProcessOutcome::TimedOut => Ok(SchemataBuildOutcome::TimedOut),
+        ProcessOutcome::Exited(status) => {
+            let text = fs::read_to_string(&messages_path).unwrap_or_default();
+            let parsed = parse_cargo_json_messages(&text);
+            if status.success() {
+                Ok(SchemataBuildOutcome::Compiled(parsed.executables))
+            } else {
+                Ok(SchemataBuildOutcome::Failed(parsed.error_spans))
+            }
+        }
+    }
+}
+
+enum SchemataExecOutcome {
+    Escaped,
+    Killed,
+    TimedOut,
+    Unsupported,
+}
+
+fn run_schemata_executables(
+    executables: &[CompiledTestExecutable],
+    package_directory: &Path,
+    libtest_args: &[String],
+    mutant_id: Option<u32>,
+    selection: &CandidateTestSelection,
+    timeout: Duration,
+) -> Result<SchemataExecOutcome, RunError> {
+    match selection {
+        CandidateTestSelection::NotCovered => Ok(SchemataExecOutcome::Escaped),
+        CandidateTestSelection::FullSuite => {
+            for executable in executables {
+                let outcome = run_single_test_binary(
+                    &executable.path,
+                    package_directory,
+                    libtest_args,
+                    None,
+                    mutant_id,
+                    timeout,
+                )?;
+                if !matches!(outcome, SchemataExecOutcome::Escaped) {
+                    return Ok(outcome);
+                }
+            }
+            Ok(SchemataExecOutcome::Escaped)
+        }
+        CandidateTestSelection::Tests(tests) => {
+            for test in tests {
+                let Some(executable) = find_matching_executable(executables, test) else {
+                    return Ok(SchemataExecOutcome::Unsupported);
+                };
+                let outcome = run_single_test_binary(
+                    &executable.path,
+                    package_directory,
+                    libtest_args,
+                    Some(&test.name),
+                    mutant_id,
+                    timeout,
+                )?;
+                if !matches!(outcome, SchemataExecOutcome::Escaped) {
+                    return Ok(outcome);
+                }
+            }
+            Ok(SchemataExecOutcome::Escaped)
+        }
+    }
+}
+
+fn find_matching_executable<'a>(
+    executables: &'a [CompiledTestExecutable],
+    test: &TestIdentity,
+) -> Option<&'a CompiledTestExecutable> {
+    executables.iter().find(|exec| {
+        (exec.package_name.is_empty() || exec.package_name == test.package)
+            && executable_matches_target(exec, &test.target)
+    })
+}
+
+fn executable_matches_target(exec: &CompiledTestExecutable, target: &TestTarget) -> bool {
+    let (expected_name, expected_kind) = match target {
+        TestTarget::Library => {
+            return exec
+                .target_kinds
+                .iter()
+                .any(|kind| kind == "lib" || kind == "proc-macro");
+        }
+        TestTarget::Binary(name) => (name.as_str(), "bin"),
+        TestTarget::Integration(name) => (name.as_str(), "test"),
+        TestTarget::Example(name) => (name.as_str(), "example"),
+        TestTarget::Benchmark(name) => (name.as_str(), "bench"),
+    };
+    exec.target_name == expected_name && exec.target_kinds.iter().any(|kind| kind == expected_kind)
+}
+
+fn run_single_test_binary(
+    executable: &Path,
+    package_directory: &Path,
+    libtest_args: &[String],
+    exact_test: Option<&str>,
+    mutant_id: Option<u32>,
+    timeout: Duration,
+) -> Result<SchemataExecOutcome, RunError> {
+    let mut command = Command::new(executable);
+    command
+        .current_dir(package_directory)
+        .args(libtest_args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if let Some(name) = exact_test {
+        command.args(["--exact", name]);
+    }
+    match mutant_id {
+        Some(id) => {
+            command.env(ACTIVE_MUTANT_VARIABLE, id.to_string());
+        }
+        None => {
+            command.env_remove(ACTIVE_MUTANT_VARIABLE);
+        }
+    }
+    stop_if_interrupted()?;
+    configure_process_group(&mut command);
+    let mut child = ProcessChild::new(command.spawn().map_err(|error| {
+        run_error(format!(
+            "could not run compiled test binary {}: {error}",
+            executable.display()
+        ))
+    })?);
+    match wait_for_process(&mut child, timeout)? {
+        ProcessOutcome::Exited(status) if status.success() => Ok(SchemataExecOutcome::Escaped),
+        ProcessOutcome::Exited(_) => Ok(SchemataExecOutcome::Killed),
+        ProcessOutcome::TimedOut => Ok(SchemataExecOutcome::TimedOut),
+    }
+}
+
+fn finish_schemata_run(
+    plan: MutationPlan,
+    compiled: &mut CompiledSchemata,
+    flags: &SchemataFlags,
+    timeout: Duration,
+    execution: &TestExecution,
+    controls: &ExecutionControls,
+    counters: &Arc<ProgressCounters>,
+) -> Result<Vec<MutationResult>, RunError> {
+    let workers = active_worker_count(plan.candidates.len(), execution, controls);
+    log_worker_count(execution, workers);
+    let mut results = Vec::with_capacity(plan.candidates.len());
+    let mut schemata_items = Vec::new();
+    let mut fallback_items = Vec::new();
+    for (index, candidate) in plan.candidates.into_iter().enumerate() {
+        if candidate.test_selection == CandidateTestSelection::NotCovered {
+            results.push(IndexedResult {
+                index,
+                result: finalize_candidate(
+                    candidate,
+                    MutationState::NotCovered,
+                    None,
+                    execution,
+                    controls,
+                    counters,
+                ),
+            });
+        } else if compiled.included_ids.contains(&(index as u32)) {
+            schemata_items.push(IndexedCandidate { index, candidate });
+        } else {
+            fallback_items.push(IndexedCandidate { index, candidate });
+        }
+    }
+    let (schemata_results, extra_fallback) = run_schemata_batch(
+        schemata_items,
+        compiled,
+        flags,
+        workers,
+        timeout,
+        execution,
+        controls,
+        counters,
+    )?;
+    results.extend(schemata_results);
+    fallback_items.extend(extra_fallback);
+    if !fallback_items.is_empty() {
+        let fallback_results = run_schemata_fallbacks(
+            fallback_items,
+            compiled,
+            timeout,
+            execution,
+            controls,
+            counters,
+        )?;
+        results.extend(fallback_results);
+    }
+    Ok(results_in_plan_order(results))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_schemata_batch(
+    items: Vec<IndexedCandidate>,
+    compiled: &mut CompiledSchemata,
+    flags: &SchemataFlags,
+    workers: usize,
+    timeout: Duration,
+    execution: &TestExecution,
+    controls: &ExecutionControls,
+    counters: &Arc<ProgressCounters>,
+) -> Result<(Vec<IndexedResult>, Vec<IndexedCandidate>), RunError> {
+    if workers < 2 || items.len() < 2 {
+        return run_schemata_sequential(
+            items, compiled, flags, timeout, execution, controls, counters,
+        );
+    }
+    run_schemata_parallel(
+        items, compiled, flags, workers, timeout, execution, controls, counters,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_schemata_sequential(
+    items: Vec<IndexedCandidate>,
+    compiled: &mut CompiledSchemata,
+    flags: &SchemataFlags,
+    timeout: Duration,
+    execution: &TestExecution,
+    controls: &ExecutionControls,
+    counters: &ProgressCounters,
+) -> Result<(Vec<IndexedResult>, Vec<IndexedCandidate>), RunError> {
+    let mut results = Vec::with_capacity(items.len());
+    let mut fallbacks = Vec::new();
+    for item in items {
+        stop_if_interrupted()?;
+        log_candidate_start(execution, &item.candidate);
+        let outcome = run_schemata_executables(
+            &compiled.executables,
+            &compiled.package_directory,
+            &flags.libtest_args,
+            Some(item.index as u32),
+            &item.candidate.test_selection,
+            timeout,
+        )?;
+        compiled.snapshot.restore(None).map_err(run_error)?;
+        match outcome {
+            SchemataExecOutcome::Unsupported => fallbacks.push(item),
+            outcome => {
+                let (state, error) = schemata_outcome_state(outcome, timeout);
+                results.push(IndexedResult {
+                    index: item.index,
+                    result: finalize_candidate_after_start(
+                        item.candidate,
+                        state,
+                        error,
+                        execution,
+                        controls,
+                        counters,
+                    ),
+                });
+            }
+        }
+    }
+    Ok((results, fallbacks))
+}
+
+struct ParallelSchemataContext<'a> {
+    executables: &'a [CompiledTestExecutable],
+    package_dir: &'a Path,
+    libtest_args: &'a [String],
+    timeout: Duration,
+    dirtied: AtomicBool,
+    snapshot_lock: Mutex<&'a mut WorkspaceSnapshot>,
+    queue: Mutex<VecDeque<IndexedCandidate>>,
+    completed: Mutex<Vec<(IndexedCandidate, SchemataExecOutcome)>>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_schemata_parallel(
+    items: Vec<IndexedCandidate>,
+    compiled: &mut CompiledSchemata,
+    flags: &SchemataFlags,
+    workers: usize,
+    timeout: Duration,
+    execution: &TestExecution,
+    controls: &ExecutionControls,
+    counters: &Arc<ProgressCounters>,
+) -> Result<(Vec<IndexedResult>, Vec<IndexedCandidate>), RunError> {
+    let (completed, remaining, dirtied) =
+        execute_schemata_workers(items, compiled, &flags.libtest_args, workers, timeout)?;
+    if dirtied {
+        compiled.snapshot.restore(None).map_err(run_error)?;
+        let mut rerun: Vec<IndexedCandidate> = completed
+            .into_iter()
+            .map(|(item, _)| item)
+            .chain(remaining)
+            .collect();
+        rerun.sort_by_key(|item| item.index);
+        return run_schemata_sequential(
+            rerun, compiled, flags, timeout, execution, controls, counters,
+        );
+    }
+    Ok(finalize_parallel_schemata_outcomes(
+        completed, timeout, execution, controls, counters,
+    ))
+}
+
+fn execute_schemata_workers(
+    items: Vec<IndexedCandidate>,
+    compiled: &mut CompiledSchemata,
+    libtest_args: &[String],
+    workers: usize,
+    timeout: Duration,
+) -> Result<
+    (
+        Vec<(IndexedCandidate, SchemataExecOutcome)>,
+        Vec<IndexedCandidate>,
+        bool,
+    ),
+    RunError,
+> {
+    let context = ParallelSchemataContext {
+        executables: &compiled.executables,
+        package_dir: &compiled.package_directory,
+        libtest_args,
+        timeout,
+        dirtied: AtomicBool::new(false),
+        snapshot_lock: Mutex::new(&mut compiled.snapshot),
+        queue: Mutex::new(VecDeque::from(items)),
+        completed: Mutex::new(Vec::new()),
+    };
+    let worker_error: Result<(), RunError> = thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| scope.spawn(|| run_schemata_worker_loop(&context)))
+            .collect();
+        join_unit_handles(handles)
+    });
+    let ParallelSchemataContext {
+        dirtied,
+        queue,
+        completed,
+        ..
+    } = context;
+    worker_error?;
+    stop_if_interrupted()?;
+    let completed = completed
+        .into_inner()
+        .map_err(|_| run_error("schemata result lock poisoned"))?;
+    let remaining = queue
+        .into_inner()
+        .map_err(|_| run_error("schemata worker queue poisoned"))?
+        .into_iter()
+        .collect();
+    Ok((completed, remaining, dirtied.load(Ordering::Acquire)))
+}
+
+fn run_schemata_worker_loop(context: &ParallelSchemataContext<'_>) -> Result<(), RunError> {
+    while !mutation_run_was_interrupted() && !context.dirtied.load(Ordering::Acquire) {
+        let next = context
+            .queue
+            .lock()
+            .map_err(|_| run_error("schemata worker queue stopped"))?
+            .pop_front();
+        let Some(item) = next else {
+            return Ok(());
+        };
+        let outcome = run_schemata_executables(
+            context.executables,
+            context.package_dir,
+            context.libtest_args,
+            Some(item.index as u32),
+            &item.candidate.test_selection,
+            context.timeout,
+        )?;
+        let changed = context
+            .snapshot_lock
+            .lock()
+            .map_err(|_| run_error("schemata snapshot lock poisoned"))?
+            .restore(None)
+            .map_err(run_error)?;
+        if changed {
+            context.dirtied.store(true, Ordering::Release);
+        }
+        context
+            .completed
+            .lock()
+            .map_err(|_| run_error("schemata result lock poisoned"))?
+            .push((item, outcome));
+    }
+    Ok(())
+}
+
+fn join_unit_handles(
+    handles: Vec<thread::ScopedJoinHandle<'_, Result<(), RunError>>>,
+) -> Result<(), RunError> {
+    let mut first_error = None;
+    for handle in handles {
+        match handle.join() {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => record_worker_error(&mut first_error, error),
+            Err(_) => record_worker_error(
+                &mut first_error,
+                run_error("schemata worker stopped unexpectedly"),
+            ),
+        }
+    }
+    first_error.map_or(Ok(()), Err)
+}
+
+fn finalize_parallel_schemata_outcomes(
+    completed: Vec<(IndexedCandidate, SchemataExecOutcome)>,
+    timeout: Duration,
+    execution: &TestExecution,
+    controls: &ExecutionControls,
+    counters: &ProgressCounters,
+) -> (Vec<IndexedResult>, Vec<IndexedCandidate>) {
+    let mut results = Vec::with_capacity(completed.len());
+    let mut fallbacks = Vec::new();
+    for (item, outcome) in completed {
+        if matches!(outcome, SchemataExecOutcome::Unsupported) {
+            fallbacks.push(item);
+            continue;
+        }
+        log_candidate_start(execution, &item.candidate);
+        let (state, error) = schemata_outcome_state(outcome, timeout);
+        results.push(IndexedResult {
+            index: item.index,
+            result: finalize_candidate_after_start(
+                item.candidate,
+                state,
+                error,
+                execution,
+                controls,
+                counters,
+            ),
+        });
+    }
+    (results, fallbacks)
+}
+
+fn run_schemata_fallbacks(
+    fallback_items: Vec<IndexedCandidate>,
+    compiled: &mut CompiledSchemata,
+    timeout: Duration,
+    execution: &TestExecution,
+    controls: &ExecutionControls,
+    counters: &Arc<ProgressCounters>,
+) -> Result<Vec<IndexedResult>, RunError> {
+    for (path, original) in &compiled.originals {
+        let copied = copied_path(&compiled.workspace, compiled.temporary.path(), path)?;
+        fs::write(&copied, original.as_bytes()).map_err(|error| {
+            run_error(format!("could not restore {}: {error}", copied.display()))
+        })?;
+    }
+    let snapshot = capture_scratch_snapshot(compiled.temporary.path())?;
+    let warm = WarmBuilds::default();
+    let scratch = WorkerScratch {
+        temporary: TemporaryWorkspace {
+            path: compiled.temporary.path.take(),
+        },
+        workspace_root: compiled.workspace.root.clone(),
+        layout_root: compiled.workspace.layout_root.clone(),
+        copied_workspace: compiled.copied_workspace.clone(),
+        dirty: None,
+        crate_prefixes: compiled.workspace.crate_prefixes.clone(),
+        snapshot,
+    };
+    warm.insert(scratch)?;
+    let indices: Vec<usize> = fallback_items.iter().map(|item| item.index).collect();
+    let candidates: Vec<MutationCandidate> = fallback_items
+        .into_iter()
+        .map(|item| item.candidate)
+        .collect();
+    let mut fallback_exec = execution.clone();
+    fallback_exec.fast_profile = true;
+    let workers = active_worker_count(candidates.len(), &fallback_exec, controls);
+    fallback_exec.build_jobs = NonZeroUsize::new(cargo_build_jobs(workers));
+    let raw_results = if workers < 2 {
+        test_candidates_sequential(
+            candidates,
+            timeout,
+            &fallback_exec,
+            controls,
+            counters,
+            &warm,
+        )?
+    } else {
+        warm.seed_each_worker()?;
+        test_candidates_in_parallel(
+            candidates,
+            workers,
+            timeout,
+            &fallback_exec,
+            controls,
+            counters,
+            &warm,
+        )?
+    };
+    Ok(indices
+        .into_iter()
+        .zip(raw_results)
+        .map(|(index, result)| IndexedResult { index, result })
+        .collect())
+}
+
+fn schemata_outcome_state(
+    outcome: SchemataExecOutcome,
+    timeout: Duration,
+) -> (MutationState, Option<String>) {
+    match outcome {
+        SchemataExecOutcome::Escaped => (MutationState::Escaped, None),
+        SchemataExecOutcome::Killed => (MutationState::Killed, None),
+        SchemataExecOutcome::TimedOut => (
+            MutationState::Errored,
+            Some(format!(
+                "cargo test timed out after {} seconds",
+                timeout.as_secs()
+            )),
+        ),
+        SchemataExecOutcome::Unsupported => (MutationState::Errored, None),
+    }
+}
+
+fn finalize_candidate(
+    candidate: MutationCandidate,
+    state: MutationState,
+    error: Option<String>,
+    execution: &TestExecution,
+    controls: &ExecutionControls,
+    counters: &ProgressCounters,
+) -> MutationResult {
+    log_candidate_start(execution, &candidate);
+    finalize_candidate_after_start(candidate, state, error, execution, controls, counters)
+}
+
+fn finalize_candidate_after_start(
+    candidate: MutationCandidate,
+    state: MutationState,
+    error: Option<String>,
+    execution: &TestExecution,
+    controls: &ExecutionControls,
+    counters: &ProgressCounters,
+) -> MutationResult {
+    log_candidate_finish(execution, controls, &candidate, state);
+    counters.record(state);
+    MutationResult {
+        source: candidate.evidence.source,
+        source_root: candidate.workspace.source_root.clone(),
+        stable_id: candidate.evidence.stable_id.into_string(),
+        blacklist_checksum: candidate.evidence.blacklist_checksum.into_string(),
+        line: candidate.evidence.line,
+        mutator: candidate.mutator,
+        diff: candidate.evidence.diff,
+        state,
+        error,
+    }
 }
 
 fn validate_adaptive_timeout(
@@ -2973,6 +3946,9 @@ fn run_cargo_command(
     if let Some(jobs) = execution.build_jobs {
         command.arg("-j").arg(jobs.get().to_string());
     }
+    if execution.fast_profile {
+        apply_fast_test_profile(&mut command);
+    }
     if let Some(cargo_home) = &workspace.cargo_home {
         command.env("CARGO_HOME", copied_path(workspace, temporary, cargo_home)?);
     }
@@ -4310,7 +5286,7 @@ impl WorkerScratch {
     /// Restores any workspace files created, changed, or deleted by a test run.
     fn reset_after_mutant(&mut self) -> Result<(), RunError> {
         let skip = self.dirty.as_ref().map(|dirty| dirty.relative.as_path());
-        self.snapshot.restore(skip).map_err(run_error)
+        self.snapshot.restore(skip).map(|_| ()).map_err(run_error)
     }
 
     fn restore_dirty(&mut self) -> Result<(), RunError> {

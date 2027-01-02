@@ -33,6 +33,7 @@ struct ScanState<'a> {
     now: SystemTime,
     present: BTreeSet<PathBuf>,
     changed: Vec<PathBuf>,
+    removed_any: bool,
 }
 
 impl WorkspaceSnapshot {
@@ -46,7 +47,7 @@ impl WorkspaceSnapshot {
         })
     }
 
-    pub(crate) fn restore(&mut self, skip_relative: Option<&Path>) -> Result<(), String> {
+    pub(crate) fn restore(&mut self, skip_relative: Option<&Path>) -> Result<bool, String> {
         let mut state = ScanState {
             root: &self.root,
             skip_top: &self.skip_top,
@@ -55,18 +56,23 @@ impl WorkspaceSnapshot {
             now: SystemTime::now(),
             present: BTreeSet::new(),
             changed: Vec::new(),
+            removed_any: false,
         };
         scan_dir(&self.root, &mut state)?;
         let ScanState {
-            present, changed, ..
+            present,
+            changed,
+            removed_any,
+            ..
         } = state;
-        restore_entries(
+        let restored_any = restore_entries(
             &self.root,
             &mut self.entries,
             &present,
             &changed,
             skip_relative,
-        )
+        )?;
+        Ok(removed_any || restored_any)
     }
 }
 
@@ -144,6 +150,7 @@ fn scan_entry(path: &Path, state: &mut ScanState<'_>) -> Result<(), String> {
         .map_err(|_| format!("path left snapshot root: {}", path.display()))?
         .to_path_buf();
     let Some(expected) = state.entries.get(&relative) else {
+        state.removed_any = true;
         return remove_path(path);
     };
     if state.skip_relative == Some(relative.as_path()) {
@@ -177,7 +184,10 @@ fn verify_snapshot_entry(
             }
             Ok(())
         }
-        _ => remove_path(path),
+        _ => {
+            state.removed_any = true;
+            remove_path(path)
+        }
     }
 }
 
@@ -193,6 +203,7 @@ fn verify_snapshot_symlink(
         state.present.insert(relative);
         Ok(())
     } else {
+        state.removed_any = true;
         remove_path(path)
     }
 }
@@ -229,7 +240,8 @@ fn restore_entries(
     present: &BTreeSet<PathBuf>,
     changed: &[PathBuf],
     skip_relative: Option<&Path>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
+    let mut restored_any = false;
     for (relative, entry) in entries.iter_mut() {
         if skip_relative == Some(relative.as_path()) {
             continue;
@@ -240,8 +252,9 @@ fn restore_entries(
             continue;
         }
         write_snapshot_entry(&root.join(relative), entry)?;
+        restored_any = true;
     }
-    Ok(())
+    Ok(restored_any)
 }
 
 fn write_snapshot_entry(path: &Path, entry: &mut SnapshotEntry) -> Result<(), String> {
