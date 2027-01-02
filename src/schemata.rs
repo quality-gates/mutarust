@@ -717,6 +717,18 @@ fn scan_workspace_entry(
         }
     } else if path.extension().is_some_and(|ext| ext == "rs") {
         scan_rust_source_file(&path, in_non_doctest_dir, scan);
+    } else if path.file_name().and_then(|n| n.to_str()) == Some("Cargo.toml") {
+        scan_manifest_lints(&path, scan);
+    }
+}
+
+fn scan_manifest_lints(path: &Path, scan: &mut WorkspaceSchemataScan) {
+    let Ok(text) = fs::read_to_string(path) else {
+        mark_scan_conservative(scan);
+        return;
+    };
+    if text.contains("[lints") || text.contains(".lints]") {
+        scan.has_deny_lints = true;
     }
 }
 
@@ -747,13 +759,30 @@ fn is_skipped_scan_dir(path: &Path) -> bool {
 }
 
 fn is_non_doctest_dir(path: &Path) -> bool {
-    path.file_name()
+    let is_cargo_special = path
+        .file_name()
         .and_then(|name| name.to_str())
-        .is_some_and(|name| matches!(name, "tests" | "benches" | "examples"))
+        .is_some_and(|name| matches!(name, "tests" | "benches" | "examples"));
+    is_cargo_special
+        && path
+            .parent()
+            .is_some_and(|parent| parent.join("Cargo.toml").is_file())
 }
 
 pub(crate) fn source_has_deny_lints(source: &str) -> bool {
-    source.contains("deny(") || source.contains("forbid(")
+    has_keyword_before_paren(source, "deny") || has_keyword_before_paren(source, "forbid")
+}
+
+fn has_keyword_before_paren(source: &str, keyword: &str) -> bool {
+    let mut rest = source;
+    while let Some(index) = rest.find(keyword) {
+        let after = &rest[index + keyword.len()..];
+        if after.trim_start().starts_with('(') {
+            return true;
+        }
+        rest = after;
+    }
+    false
 }
 
 fn source_clears_env(source: &str) -> bool {
@@ -791,7 +820,7 @@ fn line_has_doctest_code(line: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{SourceEdit, rewrite_source, source_has_doctests};
+    use super::{SourceEdit, rewrite_source, source_has_deny_lints, source_has_doctests};
 
     #[test]
     fn plain_doc_comments_are_not_doctests() {
@@ -811,6 +840,9 @@ mod tests {
         assert!(source_has_doctests(
             "#![doc = include_str!(\"../README.md\")]\npub fn f() {}\n"
         ));
+        assert!(source_has_deny_lints("#![deny (unused_variables)]\n"));
+        assert!(source_has_deny_lints("#[forbid(unsafe_code)]\n"));
+        assert!(!source_has_deny_lints("fn deny_access() {}\n"));
     }
 
     #[test]

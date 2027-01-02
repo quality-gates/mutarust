@@ -269,49 +269,21 @@ fn package_at_directory(directory: &Path) -> Option<(Package, BTreeSet<String>)>
     Some((package, active_features))
 }
 
-struct LockFileCleanupGuard {
-    path: PathBuf,
-}
-
-impl Drop for LockFileCleanupGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
-    }
-}
-
 fn cargo_metadata(
     directory: &Path,
     manifest_path: Option<&Path>,
 ) -> Result<Metadata, cargo_metadata::Error> {
-    let no_deps = run_cargo_metadata(directory, manifest_path, true, false)?;
-    record_discovered_metadata(&no_deps);
-    if !needs_full_feature_resolve(&no_deps) {
-        return Ok(no_deps);
-    }
-    let lock_file = no_deps.workspace_root.as_std_path().join("Cargo.lock");
-    let metadata = if lock_file.exists() {
-        run_cargo_metadata(directory, manifest_path, false, true).unwrap_or(no_deps)
-    } else {
-        let _guard = LockFileCleanupGuard { path: lock_file };
-        run_cargo_metadata(directory, manifest_path, false, false).unwrap_or(no_deps)
-    };
+    let metadata = run_cargo_metadata_no_deps(directory, manifest_path)?;
+    record_discovered_metadata(&metadata);
     Ok(metadata)
 }
 
-fn run_cargo_metadata(
+fn run_cargo_metadata_no_deps(
     directory: &Path,
     manifest_path: Option<&Path>,
-    no_deps: bool,
-    locked: bool,
 ) -> Result<Metadata, cargo_metadata::Error> {
     let mut command = MetadataCommand::new();
-    command.current_dir(directory);
-    if no_deps {
-        command.no_deps();
-    }
-    if locked {
-        command.other_options(["--locked".to_owned()]);
-    }
+    command.current_dir(directory).no_deps();
     if let Some(manifest_path) = manifest_path {
         command.manifest_path(manifest_path);
     }
@@ -321,56 +293,12 @@ fn run_cargo_metadata(
         let mut fallback = MetadataCommand::new();
         fallback
             .current_dir(directory)
+            .no_deps()
             .env("CARGO_BUILD_TARGET", host_target);
-        if no_deps {
-            fallback.no_deps();
-        }
-        if locked {
-            fallback.other_options(["--locked".to_owned()]);
-        }
         if let Some(manifest_path) = manifest_path {
             fallback.manifest_path(manifest_path);
         }
         fallback.exec()
-    })
-}
-
-fn needs_full_feature_resolve(metadata: &Metadata) -> bool {
-    if metadata.workspace_members.len() <= 1 {
-        return false;
-    }
-    let member_names: BTreeSet<&str> = metadata
-        .packages
-        .iter()
-        .filter(|pkg| metadata.workspace_members.contains(&pkg.id))
-        .map(|pkg| pkg.name.as_str())
-        .collect();
-    metadata
-        .packages
-        .iter()
-        .filter(|pkg| metadata.workspace_members.contains(&pkg.id))
-        .any(|pkg| package_has_cross_member_features(pkg, &member_names))
-}
-
-fn package_has_cross_member_features(pkg: &Package, member_names: &BTreeSet<&str>) -> bool {
-    let mut member_dep_aliases = BTreeSet::new();
-    for dep in &pkg.dependencies {
-        if member_names.contains(dep.name.as_str()) {
-            if !dep.features.is_empty() || !dep.uses_default_features {
-                return true;
-            }
-            member_dep_aliases.insert(dep.rename.as_deref().unwrap_or(dep.name.as_str()));
-        }
-    }
-    if member_dep_aliases.is_empty() {
-        return false;
-    }
-    pkg.features.values().flatten().any(|entry| {
-        let target = entry
-            .strip_prefix("dep:")
-            .or_else(|| entry.split_once('/').map(|(name, _)| name))
-            .map(|name| name.strip_suffix('?').unwrap_or(name));
-        target.is_some_and(|name| member_dep_aliases.contains(name))
     })
 }
 
@@ -2442,47 +2370,193 @@ fn active_package_features(metadata: &Metadata, package: &Package) -> BTreeSet<S
             .map(|node| node.features.iter().map(ToString::to_string).collect())
             .unwrap_or_default();
     }
-    default_package_features(package)
+    resolve_workspace_features(metadata)
+        .remove(package.name.as_str())
+        .unwrap_or_default()
 }
 
-fn default_package_features(package: &Package) -> BTreeSet<String> {
-    let mut active = BTreeSet::new();
-    if !package.features.contains_key("default") {
-        return active;
-    }
-    let optional_deps: BTreeSet<&str> = package
-        .dependencies
-        .iter()
-        .filter(|dep| dep.optional)
-        .map(|dep| dep.rename.as_deref().unwrap_or(dep.name.as_str()))
-        .collect();
-    let mut stack = vec!["default".to_owned()];
-    while let Some(feature) = stack.pop() {
-        if !active.insert(feature.clone()) {
-            continue;
+struct WorkspaceFeatureState<'a> {
+    members: HashMap<&'a str, &'a Package>,
+    active_features: HashMap<&'a str, BTreeSet<String>>,
+    active_deps: HashMap<&'a str, BTreeSet<String>>,
+}
+
+fn resolve_workspace_features(metadata: &Metadata) -> HashMap<String, BTreeSet<String>> {
+    let mut state = WorkspaceFeatureState::seed(metadata);
+    while state.step() {}
+    state
+        .active_features
+        .into_iter()
+        .map(|(name, features)| (name.to_owned(), features))
+        .collect()
+}
+
+impl<'a> WorkspaceFeatureState<'a> {
+    fn seed(metadata: &'a Metadata) -> Self {
+        let mut members = HashMap::new();
+        let mut active_features = HashMap::new();
+        let mut active_deps = HashMap::new();
+        for package in &metadata.packages {
+            if !metadata.workspace_members.contains(&package.id) {
+                continue;
+            }
+            let name = package.name.as_str();
+            members.insert(name, package);
+            let mut features = BTreeSet::new();
+            if package.features.contains_key("default") {
+                features.insert("default".to_owned());
+            }
+            active_features.insert(name, features);
+            let deps = package
+                .dependencies
+                .iter()
+                .filter(|dep| !dep.optional)
+                .map(|dep| {
+                    dep.rename
+                        .as_deref()
+                        .unwrap_or(dep.name.as_str())
+                        .to_owned()
+                })
+                .collect();
+            active_deps.insert(name, deps);
         }
-        let Some(entries) = package.features.get(&feature) else {
-            continue;
-        };
-        for entry in entries {
-            if let Some(next) = local_feature_target(entry, package, &optional_deps) {
-                stack.push(next);
+        Self {
+            members,
+            active_features,
+            active_deps,
+        }
+    }
+
+    fn step(&mut self) -> bool {
+        let mut changed = false;
+        let names: Vec<&'a str> = self.members.keys().copied().collect();
+        for name in names {
+            let package = self.members[name];
+            changed |= self.propagate_dependencies(name, package);
+            changed |= self.propagate_features(name, package);
+        }
+        changed
+    }
+
+    fn propagate_dependencies(&mut self, name: &'a str, package: &'a Package) -> bool {
+        let mut changed = false;
+        let active_aliases = self.active_deps.get(name).cloned().unwrap_or_default();
+        for dep in &package.dependencies {
+            let alias = dep.rename.as_deref().unwrap_or(dep.name.as_str());
+            if dep.optional && !active_aliases.contains(alias) {
+                continue;
+            }
+            let Some(&target) = self.members.get(dep.name.as_str()) else {
+                continue;
+            };
+            if dep.uses_default_features && target.features.contains_key("default") {
+                changed |= self.enable_feature(target.name.as_str(), "default");
+            }
+            for feature in &dep.features {
+                changed |= self.enable_feature(target.name.as_str(), feature);
             }
         }
+        changed
     }
-    active
+
+    fn propagate_features(&mut self, name: &'a str, package: &'a Package) -> bool {
+        let mut changed = false;
+        let current = self.active_features.get(name).cloned().unwrap_or_default();
+        for feature in current {
+            let Some(entries) = package.features.get(&feature) else {
+                continue;
+            };
+            for entry in entries {
+                changed |= self.apply_feature_entry(name, package, entry);
+            }
+        }
+        changed
+    }
+
+    fn apply_feature_entry(&mut self, name: &'a str, package: &'a Package, entry: &str) -> bool {
+        if let Some(alias) = entry.strip_prefix("dep:") {
+            return self.enable_dep(name, alias);
+        }
+        if let Some((raw_alias, sub_feature)) = entry.split_once('/') {
+            return self.apply_dep_feature(name, package, raw_alias, sub_feature);
+        }
+        let mut changed = false;
+        if package.features.contains_key(entry) {
+            changed |= self.enable_feature(name, entry);
+        }
+        if package_has_optional_dep(package, entry) {
+            changed |= self.enable_dep(name, entry);
+            changed |= self.enable_feature(name, entry);
+        }
+        changed
+    }
+
+    fn apply_dep_feature(
+        &mut self,
+        name: &'a str,
+        package: &'a Package,
+        raw_alias: &str,
+        sub_feature: &str,
+    ) -> bool {
+        let (alias, weak) = match raw_alias.strip_suffix('?') {
+            Some(stripped) => (stripped, true),
+            None => (raw_alias, false),
+        };
+        let mut changed = false;
+        if !weak {
+            changed |= self.enable_dep(name, alias);
+            if package.features.contains_key(alias) || package_has_optional_dep(package, alias) {
+                changed |= self.enable_feature(name, alias);
+            }
+        }
+        let dep_is_active = self
+            .active_deps
+            .get(name)
+            .is_some_and(|deps| deps.contains(alias));
+        if dep_is_active {
+            changed |= self.enable_member_dep_feature(package, alias, sub_feature);
+        }
+        changed
+    }
+
+    fn enable_member_dep_feature(
+        &mut self,
+        package: &'a Package,
+        alias: &str,
+        sub_feature: &str,
+    ) -> bool {
+        let mut changed = false;
+        for dep in &package.dependencies {
+            let dep_alias = dep.rename.as_deref().unwrap_or(dep.name.as_str());
+            if dep_alias == alias {
+                if let Some(&target) = self.members.get(dep.name.as_str()) {
+                    changed |= self.enable_feature(target.name.as_str(), sub_feature);
+                }
+            }
+        }
+        changed
+    }
+
+    fn enable_feature(&mut self, member: &'a str, feature: &str) -> bool {
+        self.active_features
+            .entry(member)
+            .or_default()
+            .insert(feature.to_owned())
+    }
+
+    fn enable_dep(&mut self, member: &'a str, alias: &str) -> bool {
+        self.active_deps
+            .entry(member)
+            .or_default()
+            .insert(alias.to_owned())
+    }
 }
 
-fn local_feature_target(
-    entry: &str,
-    package: &Package,
-    optional_deps: &BTreeSet<&str>,
-) -> Option<String> {
-    if entry.starts_with("dep:") || entry.contains("?/") {
-        return None;
-    }
-    let name = entry.split('/').next().unwrap_or(entry);
-    (package.features.contains_key(name) || optional_deps.contains(name)).then(|| name.to_owned())
+fn package_has_optional_dep(package: &Package, alias: &str) -> bool {
+    package
+        .dependencies
+        .iter()
+        .any(|dep| dep.optional && dep.rename.as_deref().unwrap_or(dep.name.as_str()) == alias)
 }
 
 fn is_active_target(target: &cargo_metadata::Target, active_features: &BTreeSet<String>) -> bool {

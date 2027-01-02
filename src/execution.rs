@@ -6,12 +6,15 @@ use std::io::{self, Write};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use cargo_metadata::{Metadata, MetadataCommand, Target, TargetKind};
+
+#[cfg(any(unix, windows))]
+use std::sync::atomic::AtomicBool;
 
 use crate::blacklist::Blacklist;
 use crate::coverage::{CoverageMap, PerTestCoverageMap, TestIdentity, TestTarget, parse_lcov};
@@ -1435,16 +1438,19 @@ fn has_configured_cargo_runner(workspace_root: &Path) -> bool {
             return true;
         }
     }
-    env::var_os("CARGO_HOME")
-        .map(PathBuf::from)
-        .is_some_and(|home| cargo_config_sets_runner(&home))
+    let cargo_home = env::var_os("CARGO_HOME").map(PathBuf::from).or_else(|| {
+        env::var_os("HOME")
+            .or_else(|| env::var_os("USERPROFILE"))
+            .map(|home| PathBuf::from(home).join(".cargo"))
+    });
+    cargo_home.is_some_and(|home| cargo_config_sets_runner(&home))
 }
 
 fn cargo_config_sets_runner(directory: &Path) -> bool {
     for name in ["config.toml", "config"] {
         let path = directory.join(name);
         if let Ok(text) = fs::read_to_string(&path) {
-            if text.contains("runner") {
+            if text.contains("runner") || text.contains("include") {
                 return true;
             }
         }
@@ -1741,7 +1747,7 @@ fn rewrite_all_schemata_files(
             .collect();
         let copied = copied_path(workspace, temporary, path)?;
         if active.is_empty() {
-            write_scratch_file(&copied, original.as_bytes()).map_err(|error| {
+            write_scratch_file(temporary, &copied, original.as_bytes()).map_err(|error| {
                 run_error(format!("could not restore {}: {error}", copied.display()))
             })?;
             continue;
@@ -1753,7 +1759,7 @@ fn rewrite_all_schemata_files(
         } else {
             rewritten.text.as_bytes()
         };
-        write_scratch_file(&copied, contents)
+        write_scratch_file(temporary, &copied, contents)
             .map_err(|error| run_error(format!("could not write {}: {error}", copied.display())))?;
         if !rewritten.included.is_empty() {
             rewritten_map.insert(copied, rewritten);
@@ -1880,12 +1886,12 @@ fn run_schemata_executables(
     selection: &CandidateTestSelection,
     timeout: Duration,
 ) -> Result<SchemataExecOutcome, RunError> {
-    let deadline = Instant::now() + timeout;
+    let deadline = Instant::now().checked_add(timeout);
     match selection {
         CandidateTestSelection::NotCovered => Ok(SchemataExecOutcome::Escaped),
         CandidateTestSelection::FullSuite => {
             for executable in target.executables {
-                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                let Some(remaining) = remaining_until(deadline, timeout) else {
                     return Ok(SchemataExecOutcome::TimedOut);
                 };
                 let work_dir = executable_working_dir(executable, target);
@@ -1905,7 +1911,7 @@ fn run_schemata_executables(
         }
         CandidateTestSelection::Tests(tests) => {
             for test in tests {
-                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                let Some(remaining) = remaining_until(deadline, timeout) else {
                     return Ok(SchemataExecOutcome::TimedOut);
                 };
                 let Some(executable) = find_matching_executable(target.executables, test) else {
@@ -1926,6 +1932,13 @@ fn run_schemata_executables(
             }
             Ok(SchemataExecOutcome::Escaped)
         }
+    }
+}
+
+fn remaining_until(deadline: Option<Instant>, fallback: Duration) -> Option<Duration> {
+    match deadline {
+        Some(limit) => limit.checked_duration_since(Instant::now()),
+        None => Some(fallback),
     }
 }
 
@@ -2127,6 +2140,7 @@ struct ParallelSchemataContext<'a> {
     executables: &'a [CompiledTestExecutable],
     workspace: &'a Workspace,
     compiled_root: &'a Path,
+    snapshot_template: &'a WorkspaceSnapshot,
     libtest_args: &'a [String],
     timeout: Duration,
     queue: Mutex<VecDeque<IndexedCandidate>>,
@@ -2180,6 +2194,7 @@ fn execute_schemata_workers(
         executables: &compiled.executables,
         workspace: &compiled.workspace,
         compiled_root: compiled.temporary.path(),
+        snapshot_template: &compiled.snapshot,
         libtest_args,
         timeout,
         queue: Mutex::new(VecDeque::from(items)),
@@ -2214,9 +2229,11 @@ fn execute_schemata_workers(
 
 fn run_schemata_worker_loop(context: &ParallelSchemataContext<'_>) -> Result<(), RunError> {
     let temporary = TemporaryWorkspace::create()?;
-    copy_workspace(context.workspace, temporary.path())?;
+    let mut snapshot = context
+        .snapshot_template
+        .materialize_into(temporary.path())
+        .map_err(run_error)?;
     let worker_package_dir = copied_package_directory(context.workspace, temporary.path())?;
-    let mut snapshot = capture_scratch_snapshot(temporary.path())?;
     while !mutation_run_was_interrupted() {
         let next = context
             .queue
@@ -2301,9 +2318,9 @@ fn run_schemata_fallbacks(
 ) -> Result<Vec<IndexedResult>, RunError> {
     for (path, original) in &compiled.originals {
         let copied = copied_path(&compiled.workspace, compiled.temporary.path(), path)?;
-        write_scratch_file(&copied, original.as_bytes()).map_err(|error| {
-            run_error(format!("could not restore {}: {error}", copied.display()))
-        })?;
+        write_scratch_file(compiled.temporary.path(), &copied, original.as_bytes()).map_err(
+            |error| run_error(format!("could not restore {}: {error}", copied.display())),
+        )?;
     }
     let snapshot = capture_scratch_snapshot(compiled.temporary.path())?;
     let warm = WarmBuilds::default();
@@ -4309,7 +4326,7 @@ fn wait_for_process(
     if let Some(status) = child.try_wait()? {
         return Ok(ProcessOutcome::Exited(status));
     }
-    let deadline = Instant::now() + timeout;
+    let deadline = Instant::now().checked_add(timeout);
     #[cfg(target_os = "linux")]
     if let Some(outcome) = wait_for_process_pidfd(child, deadline)? {
         return Ok(outcome);
@@ -4323,7 +4340,7 @@ fn wait_for_process(
 
 fn wait_for_process_poll(
     child: &mut ProcessChild,
-    deadline: Instant,
+    deadline: Option<Instant>,
 ) -> Result<ProcessOutcome, RunError> {
     let mut interval = Duration::from_millis(1);
     let max_interval = Duration::from_millis(5);
@@ -4331,15 +4348,22 @@ fn wait_for_process_poll(
         if let Some(outcome) = check_wait_state(child, deadline)? {
             return Ok(outcome);
         }
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        thread::sleep(interval.min(remaining));
+        let sleep_for = wait_slice(deadline, interval);
+        thread::sleep(sleep_for);
         interval = (interval * 2).min(max_interval);
+    }
+}
+
+fn wait_slice(deadline: Option<Instant>, cap: Duration) -> Duration {
+    match deadline {
+        Some(limit) => limit.saturating_duration_since(Instant::now()).min(cap),
+        None => cap,
     }
 }
 
 fn check_wait_state(
     child: &mut ProcessChild,
-    deadline: Instant,
+    deadline: Option<Instant>,
 ) -> Result<Option<ProcessOutcome>, RunError> {
     if let Some(status) = child.try_wait()? {
         return Ok(Some(ProcessOutcome::Exited(status)));
@@ -4348,7 +4372,7 @@ fn check_wait_state(
         child.stop_and_reap()?;
         return Err(run_error("mutation run interrupted"));
     }
-    if Instant::now() >= deadline {
+    if deadline.is_some_and(|limit| Instant::now() >= limit) {
         child.stop_and_reap()?;
         return Ok(Some(ProcessOutcome::TimedOut));
     }
@@ -4370,7 +4394,7 @@ impl Drop for OwnedRawFd {
 #[cfg(target_os = "linux")]
 fn wait_for_process_pidfd(
     child: &mut ProcessChild,
-    deadline: Instant,
+    deadline: Option<Instant>,
 ) -> Result<Option<ProcessOutcome>, RunError> {
     let Ok(pid) = libc::pid_t::try_from(child.process.id()) else {
         return Ok(None);
@@ -4385,9 +4409,7 @@ fn wait_for_process_pidfd(
         if let Some(outcome) = check_wait_state(child, deadline)? {
             return Ok(Some(outcome));
         }
-        let slice = deadline
-            .saturating_duration_since(Instant::now())
-            .min(max_slice);
+        let slice = wait_slice(deadline, max_slice);
         let timeout_ms = slice.as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
         let mut pollfd = libc::pollfd {
             fd: fd.0,
@@ -4404,7 +4426,7 @@ fn wait_for_process_pidfd(
 #[cfg(target_os = "macos")]
 fn wait_for_process_kqueue(
     child: &mut ProcessChild,
-    deadline: Instant,
+    deadline: Option<Instant>,
 ) -> Result<Option<ProcessOutcome>, RunError> {
     let kq = unsafe { libc::kqueue() };
     if kq < 0 {
@@ -4429,9 +4451,7 @@ fn wait_for_process_kqueue(
         if let Some(outcome) = check_wait_state(child, deadline)? {
             return Ok(Some(outcome));
         }
-        let slice = deadline
-            .saturating_duration_since(Instant::now())
-            .min(max_slice);
+        let slice = wait_slice(deadline, max_slice);
         let spec = libc::timespec {
             tv_sec: slice.as_secs() as libc::time_t,
             tv_nsec: slice.subsec_nanos() as libc::c_long,
@@ -5547,7 +5567,12 @@ impl WorkerScratch {
         let Some(dirty) = self.dirty.take() else {
             return Ok(());
         };
-        write_scratch_file(&dirty.path, dirty.original.as_bytes()).map_err(|error| {
+        write_scratch_file(
+            self.temporary.path(),
+            &dirty.path,
+            dirty.original.as_bytes(),
+        )
+        .map_err(|error| {
             run_error(format!(
                 "could not restore {}: {error}",
                 dirty.path.display()
@@ -5587,9 +5612,10 @@ impl WorkerScratch {
     }
 
     fn write_mutant(&mut self, candidate: &MutationCandidate) -> Result<(), RunError> {
+        let temporary = self.temporary.path().to_path_buf();
         let dirty = self.ensure_dirty_for(&candidate.workspace, &candidate.source)?;
         let mutant = apply_candidate_mutation(candidate, &dirty.original)?;
-        write_scratch_file(&dirty.path, mutant.as_bytes()).map_err(|error| {
+        write_scratch_file(&temporary, &dirty.path, mutant.as_bytes()).map_err(|error| {
             run_error(format!("could not write {}: {error}", dirty.path.display()))
         })
     }
@@ -5604,20 +5630,16 @@ impl WorkerScratch {
             Some(existing) => existing.clone(),
             None => {
                 let copy = temporary.join("original-source").join(&dirty.relative);
-                let parent = copy.parent().expect("original source must have a parent");
-                fs::create_dir_all(parent).map_err(|error| {
-                    run_error(format!("could not create {}: {error}", parent.display()))
-                })?;
                 dirty.original_copy = Some(copy.clone());
                 copy
             }
         };
-        write_scratch_file(&original, dirty.original.as_bytes()).map_err(|error| {
+        write_scratch_file(&temporary, &original, dirty.original.as_bytes()).map_err(|error| {
             run_error(format!("could not write {}: {error}", original.display()))
         })?;
         let mutant = apply_candidate_mutation(candidate, &dirty.original)?;
         let changed = dirty.path.clone();
-        write_scratch_file(&changed, mutant.as_bytes()).map_err(|error| {
+        write_scratch_file(&temporary, &changed, mutant.as_bytes()).map_err(|error| {
             run_error(format!("could not write {}: {error}", changed.display()))
         })?;
         Ok(CustomMutationSources { original, changed })

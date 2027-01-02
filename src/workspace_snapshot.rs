@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 #[cfg(unix)]
@@ -27,6 +27,8 @@ struct SnapshotFile {
     modified: Option<SystemTime>,
     #[cfg(unix)]
     unix_meta: UnixFileMeta,
+    #[cfg(not(unix))]
+    readonly: bool,
 }
 
 #[cfg(unix)]
@@ -65,19 +67,56 @@ struct ScanState<'a> {
     removed_any: bool,
 }
 
-/// Writes bytes to a scratch file without following symbolic links or shared
-/// hard links outside the temporary workspace.
-pub(crate) fn write_scratch_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+/// Writes bytes to a scratch file inside `root` without following any symlinked
+/// parent directory, symlinked target, hard link, or read-only file.
+pub(crate) fn write_scratch_file(root: &Path, path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let relative = path.strip_prefix(root).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "path {} escapes scratch root {}",
+                path.display(),
+                root.display()
+            ),
+        )
+    })?;
+    ensure_real_parent_dirs(root, relative)?;
     if let Ok(metadata) = fs::symlink_metadata(path) {
-        if !is_private_regular_file(&metadata) {
-            if metadata.file_type().is_dir() {
-                fs::remove_dir_all(path)?;
-            } else {
-                fs::remove_file(path)?;
-            }
+        if metadata.file_type().is_dir() {
+            fs::remove_dir_all(path)?;
+        } else {
+            fs::remove_file(path)?;
         }
     }
     fs::write(path, bytes)
+}
+
+fn ensure_real_parent_dirs(root: &Path, relative: &Path) -> io::Result<()> {
+    let Some(parent) = relative.parent() else {
+        return Ok(());
+    };
+    let mut current = root.to_path_buf();
+    for component in parent.components() {
+        let Component::Normal(segment) = component else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid scratch path component in {}", relative.display()),
+            ));
+        };
+        current.push(segment);
+        match fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_dir() => {}
+            Ok(_) => {
+                fs::remove_file(&current)?;
+                fs::create_dir(&current)?;
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                fs::create_dir(&current)?;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
 }
 
 fn is_private_regular_file(metadata: &fs::Metadata) -> bool {
@@ -101,6 +140,20 @@ impl WorkspaceSnapshot {
         Ok(Self {
             root: root.to_path_buf(),
             skip_top: skip_top.iter().map(|name| (*name).to_owned()).collect(),
+            entries,
+        })
+    }
+
+    pub(crate) fn materialize_into(&self, destination: &Path) -> Result<Self, String> {
+        let mut entries = BTreeMap::new();
+        for (relative, entry) in &self.entries {
+            let target = destination.join(relative);
+            let cloned = materialize_entry(destination, &target, entry)?;
+            entries.insert(relative.clone(), cloned);
+        }
+        Ok(Self {
+            root: destination.to_path_buf(),
+            skip_top: self.skip_top.clone(),
             entries,
         })
     }
@@ -131,6 +184,43 @@ impl WorkspaceSnapshot {
             skip_relative,
         )?;
         Ok(removed_any || restored_any)
+    }
+}
+
+fn materialize_entry(
+    root: &Path,
+    path: &Path,
+    entry: &SnapshotEntry,
+) -> Result<SnapshotEntry, String> {
+    match entry {
+        SnapshotEntry::Directory => {
+            fs::create_dir_all(path)
+                .map_err(|error| format!("could not create {}: {error}", path.display()))?;
+            Ok(SnapshotEntry::Directory)
+        }
+        SnapshotEntry::Symlink(target) => {
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|error| format!("could not create {}: {error}", parent.display()))?;
+            }
+            create_symlink(target, path).map_err(|error| {
+                format!("could not create symbolic link {}: {error}", path.display())
+            })?;
+            Ok(SnapshotEntry::Symlink(target.clone()))
+        }
+        SnapshotEntry::File(file) => {
+            let mut copy = SnapshotFile {
+                bytes: file.bytes.clone(),
+                len: file.len,
+                modified: file.modified,
+                #[cfg(unix)]
+                unix_meta: file.unix_meta,
+                #[cfg(not(unix))]
+                readonly: file.readonly,
+            };
+            restore_snapshot_file(root, path, &mut copy)?;
+            Ok(SnapshotEntry::File(copy))
+        }
     }
 }
 
@@ -183,6 +273,8 @@ fn capture_entry(
                 modified: metadata.modified().ok(),
                 #[cfg(unix)]
                 unix_meta: UnixFileMeta::from_metadata(&metadata),
+                #[cfg(not(unix))]
+                readonly: metadata.permissions().readonly(),
                 bytes,
             }),
         );
@@ -227,12 +319,25 @@ fn verify_skipped_file(
 ) -> Result<(), String> {
     let metadata = fs::symlink_metadata(path)
         .map_err(|error| format!("could not inspect {}: {error}", path.display()))?;
-    if matches!(expected, SnapshotEntry::File(_)) && is_private_regular_file(&metadata) {
-        state.present.insert(relative);
-        return Ok(());
+    if let SnapshotEntry::File(file) = expected {
+        if is_private_regular_file(&metadata) && permissions_match(&metadata, file) {
+            state.present.insert(relative);
+            return Ok(());
+        }
     }
     state.removed_any = true;
     remove_path(path)
+}
+
+fn permissions_match(metadata: &fs::Metadata, expected: &SnapshotFile) -> bool {
+    #[cfg(unix)]
+    {
+        metadata.mode() == expected.unix_meta.mode
+    }
+    #[cfg(not(unix))]
+    {
+        metadata.permissions().readonly() == expected.readonly
+    }
 }
 
 fn verify_snapshot_entry(
@@ -289,7 +394,10 @@ fn file_needs_restore(
     expected: &SnapshotFile,
     now: SystemTime,
 ) -> Result<bool, String> {
-    if metadata.len() != expected.len || metadata.modified().ok() != expected.modified {
+    if metadata.len() != expected.len
+        || metadata.modified().ok() != expected.modified
+        || !permissions_match(metadata, expected)
+    {
         return Ok(true);
     }
     #[cfg(unix)]
@@ -330,32 +438,34 @@ fn restore_entries(
         if !missing && !modified {
             continue;
         }
-        write_snapshot_entry(&root.join(relative), entry)?;
+        write_snapshot_entry(root, &root.join(relative), entry)?;
         restored_any = true;
     }
     Ok(restored_any)
 }
 
-fn write_snapshot_entry(path: &Path, entry: &mut SnapshotEntry) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|error| format!("could not create {}: {error}", parent.display()))?;
-    }
+fn write_snapshot_entry(root: &Path, path: &Path, entry: &mut SnapshotEntry) -> Result<(), String> {
     match entry {
         SnapshotEntry::Directory => fs::create_dir_all(path)
             .map_err(|error| format!("could not create {}: {error}", path.display())),
-        SnapshotEntry::Symlink(target) => create_symlink(target, path).map_err(|error| {
-            format!(
-                "could not restore symbolic link {}: {error}",
-                path.display()
-            )
-        }),
-        SnapshotEntry::File(file) => restore_snapshot_file(path, file),
+        SnapshotEntry::Symlink(target) => {
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|error| format!("could not create {}: {error}", parent.display()))?;
+            }
+            create_symlink(target, path).map_err(|error| {
+                format!(
+                    "could not restore symbolic link {}: {error}",
+                    path.display()
+                )
+            })
+        }
+        SnapshotEntry::File(file) => restore_snapshot_file(root, path, file),
     }
 }
 
-fn restore_snapshot_file(path: &Path, file: &mut SnapshotFile) -> Result<(), String> {
-    write_scratch_file(path, &file.bytes)
+fn restore_snapshot_file(root: &Path, path: &Path, file: &mut SnapshotFile) -> Result<(), String> {
+    write_scratch_file(root, path, &file.bytes)
         .map_err(|error| format!("could not restore {}: {error}", path.display()))?;
     #[cfg(unix)]
     {
@@ -366,6 +476,13 @@ fn restore_snapshot_file(path: &Path, file: &mut SnapshotFile) -> Result<(), Str
                 path.display()
             )
         })?;
+    }
+    #[cfg(not(unix))]
+    if file.readonly {
+        if let Ok(mut permissions) = fs::symlink_metadata(path).map(|m| m.permissions()) {
+            permissions.set_readonly(true);
+            let _ = fs::set_permissions(path, permissions);
+        }
     }
     if let Ok(meta) = fs::symlink_metadata(path) {
         file.modified = meta.modified().ok();
@@ -449,29 +566,39 @@ mod tests {
             std::process::id()
         ));
         let scratch = base.join("scratch");
-        let outside = base.join("outside.txt");
-        fs::create_dir_all(&scratch).expect("create scratch");
+        let outside_dir = base.join("outside-dir");
+        let outside = outside_dir.join("lib.rs");
+        fs::create_dir_all(scratch.join("src")).expect("create scratch");
+        fs::create_dir_all(&outside_dir).expect("create outside dir");
         fs::write(&outside, b"user-source").expect("write outside");
 
         let script = scratch.join("run.sh");
         fs::write(&script, b"#!/bin/sh\necho ok\n").expect("write script");
         fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod script");
 
-        let target = scratch.join("lib.rs");
+        let target = scratch.join("src").join("lib.rs");
         fs::write(&target, b"pub fn a() {}\n").expect("write target");
 
         let mut snapshot = WorkspaceSnapshot::capture(&scratch, &[]).expect("capture");
 
+        // Replace target with symlink to outside file while target is skipped.
         fs::remove_file(&target).expect("rm target");
         symlink(&outside, &target).expect("symlink target to outside");
         assert!(
             snapshot
-                .restore(Some(Path::new("lib.rs")))
+                .restore(Some(Path::new("src/lib.rs")))
                 .expect("restore skipped symlink")
         );
-        write_scratch_file(&target, b"mutated").expect("write scratch target");
+        write_scratch_file(&scratch, &target, b"mutated").expect("write scratch target");
         assert_eq!(fs::read(&outside).expect("read outside"), b"user-source");
 
+        // Replace parent directory with symlink to outside directory.
+        fs::remove_dir_all(scratch.join("src")).expect("rm src dir");
+        symlink(&outside_dir, scratch.join("src")).expect("symlink parent dir");
+        write_scratch_file(&scratch, &target, b"mutated-2").expect("write through parent");
+        assert_eq!(fs::read(&outside).expect("read outside"), b"user-source");
+
+        // Replace script with read-only hard link to outside file.
         fs::remove_file(&script).expect("rm script");
         fs::hard_link(&outside, &script).expect("hardlink script to outside");
         assert!(snapshot.restore(None).expect("restore hardlinked script"));
@@ -482,6 +609,11 @@ mod tests {
             .mode()
             & 0o777;
         assert_eq!(mode, 0o755);
+
+        // Make target read-only and verify restore + rewrite succeed.
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o444)).expect("chmod ro");
+        assert!(snapshot.restore(None).expect("restore readonly target"));
+        write_scratch_file(&scratch, &target, b"writable-again").expect("rewrite target");
 
         let _ = fs::remove_dir_all(&base);
     }
