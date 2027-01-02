@@ -294,8 +294,7 @@ fn remove_path(path: &Path) -> Result<(), String> {
 }
 
 fn is_skipped_name(name: &std::ffi::OsStr, skip_top: &[&str]) -> bool {
-    name.to_str()
-        .is_some_and(|name| skip_top.iter().any(|skipped| *skipped == name))
+    name.to_str().is_some_and(|name| skip_top.contains(&name))
 }
 
 fn is_skipped_owned(name: &std::ffi::OsStr, skip_top: &[String]) -> bool {

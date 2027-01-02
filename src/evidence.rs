@@ -581,16 +581,6 @@ fn format_usize(mut value: usize, buffer: &mut [u8; 20]) -> &[u8] {
     &buffer[cursor..]
 }
 
-#[cfg(test)]
-fn append_location(content: &mut String, location: Option<&Range<usize>>) {
-    if let Some(location) = location {
-        content.push('\0');
-        content.push_str(&location.start.to_string());
-        content.push(':');
-        content.push_str(&location.end.to_string());
-    }
-}
-
 fn unified_diff(source: &str, changes: &ChangedLines<'_>) -> String {
     use std::fmt::Write;
 
@@ -606,9 +596,9 @@ fn unified_diff(source: &str, changes: &ChangedLines<'_>) -> String {
     diff.push_str("\n+++ ");
     diff.push_str(source);
     diff.push_str("\n@@ -");
-    let _ = write!(
+    let _ = writeln!(
         diff,
-        "{},{} +{},{} @@\n",
+        "{},{} +{},{} @@",
         changes.first_line,
         changes.before.len(),
         changes.first_line,
@@ -640,7 +630,7 @@ mod tests {
     use crate::Mutation;
 
     use super::{
-        MutationEvidence, SourceLines, StableMutantId, append_location, line_starts,
+        MutationEvidence, SourceLines, StableMutantId, consume_location, line_starts,
         mutation_evidence_internal, mutation_line,
     };
 
@@ -899,9 +889,10 @@ mod tests {
         let invalid = Mutation::new(source.len() + 1..source.len() + 1, "");
         assert_eq!(mutation_line(source, &invalid), 1);
 
-        let mut content = String::from("diff");
-        append_location(&mut content, Some(&(4..12)));
-        assert_eq!(content, "diff\u{0}4:12");
+        let mut context = md5::Context::new();
+        context.consume(b"diff");
+        consume_location(&mut context, Some(&(4..12)));
+        assert_eq!(context.finalize(), md5::compute(b"diff\x004:12"));
     }
 
     #[test]

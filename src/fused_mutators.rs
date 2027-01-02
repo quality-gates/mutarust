@@ -158,7 +158,8 @@ impl FusedVisitor<'_> {
     }
 
     fn visit_binary_operators(&mut self, expression: &ExprBinary) {
-        const OPS: [(usize, fn(&BinOp) -> Option<&'static str>); 7] = [
+        type BinOpReplacer = fn(&BinOp) -> Option<&'static str>;
+        const OPS: [(usize, BinOpReplacer); 7] = [
             (SLOT_ARITHMETIC_ASSIGN_INVERT, assign_invert_replacement),
             (
                 SLOT_ARITHMETIC_ASSIGNMENT,

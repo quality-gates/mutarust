@@ -16,9 +16,12 @@ struct CachedSource {
     parsed: Option<Rc<syn::File>>,
 }
 
+type RustcCfgKey = (OsString, Option<PathBuf>);
+type RustcCfgCache = HashMap<RustcCfgKey, Option<BTreeSet<String>>>;
+
 thread_local! {
     static AST_CACHE: RefCell<HashMap<PathBuf, Option<CachedSource>>> = RefCell::new(HashMap::new());
-    static RUSTC_CFG_CACHE: RefCell<HashMap<(OsString, Option<PathBuf>), Option<BTreeSet<String>>>> = RefCell::new(HashMap::new());
+    static RUSTC_CFG_CACHE: RefCell<RustcCfgCache> = RefCell::new(HashMap::new());
     static DISCOVERED_METADATA: RefCell<Vec<Metadata>> = const { RefCell::new(Vec::new()) };
 }
 

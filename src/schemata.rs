@@ -642,9 +642,6 @@ fn spans_overlap(left: &Range<usize>, right: &Range<usize>) -> bool {
     }
 }
 
-/// Returns true when any Rust source file in the workspace has a runnable doc test.
-///
-/// Plain `///` or `//!` doc comments without code blocks do not generate doc tests.
 pub(crate) fn workspace_has_doctests(root: &Path, excluded_roots: &[PathBuf]) -> bool {
     directory_has_doctests(root, excluded_roots)
 }
