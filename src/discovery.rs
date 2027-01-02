@@ -269,24 +269,32 @@ fn package_at_directory(directory: &Path) -> Option<(Package, BTreeSet<String>)>
     Some((package, active_features))
 }
 
+struct LockFileCleanupGuard {
+    path: PathBuf,
+}
+
+impl Drop for LockFileCleanupGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
 fn cargo_metadata(
     directory: &Path,
     manifest_path: Option<&Path>,
 ) -> Result<Metadata, cargo_metadata::Error> {
-    let no_deps = run_cargo_metadata(directory, manifest_path, true)?;
-    let metadata = if needs_full_feature_resolve(&no_deps) {
-        let lockless = is_lockless_package(directory, manifest_path);
-        let full = run_cargo_metadata(directory, manifest_path, false);
-        if lockless {
-            if let Ok(resolved) = &full {
-                remove_written_lock_file(resolved);
-            }
-        }
-        full.unwrap_or(no_deps)
+    let no_deps = run_cargo_metadata(directory, manifest_path, true, false)?;
+    record_discovered_metadata(&no_deps);
+    if !needs_full_feature_resolve(&no_deps) {
+        return Ok(no_deps);
+    }
+    let lock_file = no_deps.workspace_root.as_std_path().join("Cargo.lock");
+    let metadata = if lock_file.exists() {
+        run_cargo_metadata(directory, manifest_path, false, true).unwrap_or(no_deps)
     } else {
-        no_deps
+        let _guard = LockFileCleanupGuard { path: lock_file };
+        run_cargo_metadata(directory, manifest_path, false, false).unwrap_or(no_deps)
     };
-    record_discovered_metadata(&metadata);
     Ok(metadata)
 }
 
@@ -294,11 +302,15 @@ fn run_cargo_metadata(
     directory: &Path,
     manifest_path: Option<&Path>,
     no_deps: bool,
+    locked: bool,
 ) -> Result<Metadata, cargo_metadata::Error> {
     let mut command = MetadataCommand::new();
     command.current_dir(directory);
     if no_deps {
         command.no_deps();
+    }
+    if locked {
+        command.other_options(["--locked".to_owned()]);
     }
     if let Some(manifest_path) = manifest_path {
         command.manifest_path(manifest_path);
@@ -312,6 +324,9 @@ fn run_cargo_metadata(
             .env("CARGO_BUILD_TARGET", host_target);
         if no_deps {
             fallback.no_deps();
+        }
+        if locked {
+            fallback.other_options(["--locked".to_owned()]);
         }
         if let Some(manifest_path) = manifest_path {
             fallback.manifest_path(manifest_path);
@@ -334,12 +349,29 @@ fn needs_full_feature_resolve(metadata: &Metadata) -> bool {
         .packages
         .iter()
         .filter(|pkg| metadata.workspace_members.contains(&pkg.id))
-        .any(|pkg| {
-            pkg.dependencies.iter().any(|dep| {
-                member_names.contains(dep.name.as_str())
-                    && (!dep.features.is_empty() || !dep.uses_default_features)
-            })
-        })
+        .any(|pkg| package_has_cross_member_features(pkg, &member_names))
+}
+
+fn package_has_cross_member_features(pkg: &Package, member_names: &BTreeSet<&str>) -> bool {
+    let mut member_dep_aliases = BTreeSet::new();
+    for dep in &pkg.dependencies {
+        if member_names.contains(dep.name.as_str()) {
+            if !dep.features.is_empty() || !dep.uses_default_features {
+                return true;
+            }
+            member_dep_aliases.insert(dep.rename.as_deref().unwrap_or(dep.name.as_str()));
+        }
+    }
+    if member_dep_aliases.is_empty() {
+        return false;
+    }
+    pkg.features.values().flatten().any(|entry| {
+        let target = entry
+            .strip_prefix("dep:")
+            .or_else(|| entry.split_once('/').map(|(name, _)| name))
+            .map(|name| name.strip_suffix('?').unwrap_or(name));
+        target.is_some_and(|name| member_dep_aliases.contains(name))
+    })
 }
 
 fn record_discovered_metadata(metadata: &Metadata) {
@@ -352,29 +384,6 @@ fn record_discovered_metadata(metadata: &Metadata) {
             cache.push(metadata.clone());
         }
     });
-}
-
-/// Tells if a target package tree has no `Cargo.lock` file.
-///
-/// The workspace root is the package directory or a parent of it. A tree with
-/// no lock file at or above the package therefore has no lock file in the
-/// workspace root.
-fn is_lockless_package(directory: &Path, manifest_path: Option<&Path>) -> bool {
-    let package_directory = manifest_path.and_then(Path::parent).unwrap_or(directory);
-    !package_directory
-        .ancestors()
-        .any(|ancestor| ancestor.join("Cargo.lock").is_file())
-}
-
-/// Removes the lock file that a `cargo metadata` command wrote.
-///
-/// Cargo resolves dependencies for a full `cargo metadata` command and writes
-/// `Cargo.lock` in the workspace root. Mutarust must not change the user
-/// source tree, so a package that had no lock file must have no lock file
-/// after discovery.
-fn remove_written_lock_file(metadata: &Metadata) {
-    let lock_file = metadata.workspace_root.as_std_path().join("Cargo.lock");
-    let _ = fs::remove_file(lock_file);
 }
 
 fn cargo_host_target() -> Option<String> {
@@ -2469,11 +2478,10 @@ fn local_feature_target(
     package: &Package,
     optional_deps: &BTreeSet<&str>,
 ) -> Option<String> {
-    if entry.starts_with("dep:") {
+    if entry.starts_with("dep:") || entry.contains("?/") {
         return None;
     }
     let name = entry.split('/').next().unwrap_or(entry);
-    let name = name.strip_suffix('?').unwrap_or(name);
     (package.features.contains_key(name) || optional_deps.contains(name)).then(|| name.to_owned())
 }
 

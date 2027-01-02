@@ -38,9 +38,18 @@ pub(crate) struct RewrittenSource {
 
 pub(crate) struct CompiledTestExecutable {
     pub(crate) path: PathBuf,
+    pub(crate) package_dir: Option<PathBuf>,
     pub(crate) package_name: String,
     pub(crate) target_name: String,
     pub(crate) target_kinds: Vec<String>,
+}
+
+#[derive(Default)]
+pub(crate) struct WorkspaceSchemataScan {
+    pub(crate) has_doctests: bool,
+    pub(crate) has_deny_lints: bool,
+    pub(crate) has_env_clear: bool,
+    pub(crate) uses_manifest_dir: bool,
 }
 
 pub(crate) struct CompilerErrorSpan {
@@ -231,13 +240,24 @@ impl NodeCollector<'_> {
     fn record_place_operands(&mut self, expression: &syn::Expr) {
         match expression {
             syn::Expr::Assign(assign) => self.block_place(assign.left.span()),
-            syn::Expr::Binary(binary) if is_assignment_op(&binary.op) => {
-                self.block_place(binary.left.span());
-            }
+            syn::Expr::Binary(binary) => self.record_binary_operands(binary),
             syn::Expr::Reference(reference) => self.block_place(reference.expr.span()),
             syn::Expr::MethodCall(call) => self.block_place(call.receiver.span()),
             syn::Expr::Field(field) => self.block_place(field.base.span()),
             _ => {}
+        }
+    }
+
+    fn record_binary_operands(&mut self, binary: &syn::ExprBinary) {
+        if is_assignment_op(&binary.op) {
+            self.block_place(binary.left.span());
+            return;
+        }
+        if matches!(binary.left.as_ref(), syn::Expr::Binary(_)) {
+            self.block_place(binary.left.span());
+        }
+        if matches!(binary.right.as_ref(), syn::Expr::Binary(_)) {
+            self.block_place(binary.right.span());
         }
     }
 }
@@ -489,8 +509,14 @@ fn parse_artifact_executable(value: &serde_json::Value) -> Option<CompiledTestEx
         .filter_map(|item| item.as_str().map(ToOwned::to_owned))
         .collect::<Vec<_>>();
     let package_name = parse_package_name(value).unwrap_or_default();
+    let package_dir = value
+        .get("manifest_path")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|manifest| Path::new(manifest).parent())
+        .map(Path::to_path_buf);
     Some(CompiledTestExecutable {
         path: PathBuf::from(path),
+        package_dir,
         package_name,
         target_name,
         target_kinds,
@@ -642,52 +668,104 @@ fn spans_overlap(left: &Range<usize>, right: &Range<usize>) -> bool {
     }
 }
 
-pub(crate) fn workspace_has_doctests(root: &Path, excluded_roots: &[PathBuf]) -> bool {
-    directory_has_doctests(root, excluded_roots)
+pub(crate) fn inspect_schemata_workspace(
+    root: &Path,
+    excluded_roots: &[PathBuf],
+) -> WorkspaceSchemataScan {
+    let mut scan = WorkspaceSchemataScan::default();
+    scan_workspace_dir(root, excluded_roots, false, &mut scan);
+    scan
 }
 
-fn directory_has_doctests(directory: &Path, excluded_roots: &[PathBuf]) -> bool {
+fn scan_workspace_dir(
+    directory: &Path,
+    excluded_roots: &[PathBuf],
+    in_non_doctest_dir: bool,
+    scan: &mut WorkspaceSchemataScan,
+) {
     let Ok(entries) = fs::read_dir(directory) else {
-        return true;
+        mark_scan_conservative(scan);
+        return;
     };
     for entry in entries {
         let Ok(entry) = entry else {
-            return true;
+            mark_scan_conservative(scan);
+            return;
         };
-        let path = entry.path();
-        if excluded_roots.contains(&path) {
-            continue;
-        }
-        let Ok(file_type) = entry.file_type() else {
-            return true;
-        };
-        if file_type.is_dir() {
-            if is_skipped_doctest_dir(&path) {
-                continue;
-            }
-            if directory_has_doctests(&path, excluded_roots) {
-                return true;
-            }
-        } else if path.extension().is_some_and(|ext| ext == "rs") {
-            let Ok(text) = fs::read_to_string(&path) else {
-                return true;
-            };
-            if source_has_doctests(&text) {
-                return true;
-            }
-        }
+        scan_workspace_entry(&entry, excluded_roots, in_non_doctest_dir, scan);
     }
-    false
 }
 
-fn is_skipped_doctest_dir(path: &Path) -> bool {
+fn scan_workspace_entry(
+    entry: &fs::DirEntry,
+    excluded_roots: &[PathBuf],
+    in_non_doctest_dir: bool,
+    scan: &mut WorkspaceSchemataScan,
+) {
+    let path = entry.path();
+    if excluded_roots.contains(&path) {
+        return;
+    }
+    let Ok(file_type) = entry.file_type() else {
+        mark_scan_conservative(scan);
+        return;
+    };
+    if file_type.is_dir() {
+        if !is_skipped_scan_dir(&path) {
+            let non_doctest = in_non_doctest_dir || is_non_doctest_dir(&path);
+            scan_workspace_dir(&path, excluded_roots, non_doctest, scan);
+        }
+    } else if path.extension().is_some_and(|ext| ext == "rs") {
+        scan_rust_source_file(&path, in_non_doctest_dir, scan);
+    }
+}
+
+fn scan_rust_source_file(path: &Path, in_non_doctest_dir: bool, scan: &mut WorkspaceSchemataScan) {
+    let Ok(text) = fs::read_to_string(path) else {
+        mark_scan_conservative(scan);
+        return;
+    };
+    if !in_non_doctest_dir && !scan.has_doctests && source_has_doctests(&text) {
+        scan.has_doctests = true;
+    }
+    scan.has_deny_lints |= source_has_deny_lints(&text);
+    scan.has_env_clear |= source_clears_env(&text);
+    scan.uses_manifest_dir |= text.contains("CARGO_MANIFEST_DIR");
+}
+
+fn mark_scan_conservative(scan: &mut WorkspaceSchemataScan) {
+    scan.has_doctests = true;
+    scan.has_deny_lints = true;
+    scan.has_env_clear = true;
+    scan.uses_manifest_dir = true;
+}
+
+fn is_skipped_scan_dir(path: &Path) -> bool {
     path.file_name()
         .and_then(|name| name.to_str())
-        .is_some_and(|name| matches!(name, "target" | ".git" | "tests" | "benches" | "examples"))
+        .is_some_and(|name| matches!(name, "target" | ".git"))
+}
+
+fn is_non_doctest_dir(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| matches!(name, "tests" | "benches" | "examples"))
+}
+
+pub(crate) fn source_has_deny_lints(source: &str) -> bool {
+    source.contains("deny(") || source.contains("forbid(")
+}
+
+fn source_clears_env(source: &str) -> bool {
+    source.contains("env_clear") || source.contains(ACTIVE_MUTANT_VARIABLE)
 }
 
 pub(crate) fn source_has_doctests(source: &str) -> bool {
-    if source.contains("/**") || source.contains("/*!") || source.contains("#[doc") {
+    if source.contains("/**")
+        || source.contains("/*!")
+        || source.contains("#[doc")
+        || source.contains("#![doc")
+    {
         return true;
     }
     source.lines().any(line_has_doctest_code)
@@ -705,6 +783,7 @@ fn line_has_doctest_code(line: &str) -> bool {
         return false;
     }
     doc_body.contains("```")
+        || doc_body.contains("~~~")
         || doc_body.starts_with("     ")
         || doc_body.starts_with('\t')
         || doc_body.starts_with(" \t")
@@ -722,10 +801,34 @@ mod tests {
         assert!(source_has_doctests(
             "/// ```\n/// assert_eq!(1, 1);\n/// ```\n"
         ));
+        assert!(source_has_doctests(
+            "/// ~~~\n/// assert_eq!(1, 1);\n/// ~~~\n"
+        ));
         assert!(source_has_doctests("///     let x = 1;\n"));
         assert!(source_has_doctests(
             "#[doc = \"```\\n1\\n```\"]\npub fn f() {}\n"
         ));
+        assert!(source_has_doctests(
+            "#![doc = include_str!(\"../README.md\")]\npub fn f() {}\n"
+        ));
+    }
+
+    #[test]
+    fn binary_operator_chain_preserves_precedence_at_outer_binary_expression() {
+        let source = "pub fn check(a: bool, b: bool, c: bool) -> bool {\n    a && b && c\n}\n";
+        let first_and = source.find("&&").expect("first &&");
+        let edits = vec![SourceEdit {
+            id: 0,
+            range: first_and..first_and + 2,
+            replacement: "||".to_owned(),
+        }];
+        let rewritten = rewrite_source(source, &edits);
+        assert_eq!(rewritten.included, vec![0]);
+        assert!(
+            rewritten.text.contains("0 => { a || b && c }"),
+            "rewritten source must evaluate precedence across the full binary chain: {}",
+            rewritten.text
+        );
     }
 
     #[test]

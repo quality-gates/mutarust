@@ -144,20 +144,19 @@ fn build_source_filter(
         Some(starts) => LineIndex::from_starts(text, starts),
         None => LineIndex::new(text),
     };
+    let owned_syntax = match parsed {
+        Some(_) => None,
+        None => Some(syn::parse_file(text).map_err(|error| {
+            format!(
+                "could not parse source filters for {}: {error}",
+                source.display()
+            )
+        })?),
+    };
+    let syntax = parsed.or(owned_syntax.as_ref());
     let needs_functions = filters.function_match.is_some() || text.contains("mutator-disable-func");
     let functions = if needs_functions {
-        match parsed {
-            Some(syntax) => collect_functions(syntax),
-            None => {
-                let syntax = syn::parse_file(text).map_err(|error| {
-                    format!(
-                        "could not parse source filters for {}: {error}",
-                        source.display()
-                    )
-                })?;
-                collect_functions(&syntax)
-            }
-        }
+        collect_functions(syntax.expect("source syntax must be parsed"))
     } else {
         Vec::new()
     };
@@ -175,12 +174,12 @@ fn build_source_filter(
         function_matcher,
         suppression,
         cfg_ranges: if filters.skip_with_cfg {
-            normalize_ranges(conditional_source_ranges(text, parsed))
+            normalize_ranges(conditional_source_ranges(text, syntax))
         } else {
             Vec::new()
         },
-        test_ranges: normalize_ranges(test_source_ranges(text, parsed)),
-        skip_source: filters.skip_without_test && !source_has_unit_tests(parsed),
+        test_ranges: normalize_ranges(test_source_ranges(text, syntax)),
+        skip_source: filters.skip_without_test && !source_has_unit_tests(syntax),
     })
 }
 

@@ -4,8 +4,10 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-const FAST_MTIME_SAFETY_WINDOW: Duration = Duration::from_millis(50);
-const INLINE_VERIFY_LIMIT: u64 = 64 * 1024;
+#[cfg(unix)]
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+const COARSE_CLOCK_SAFETY_WINDOW: Duration = Duration::from_secs(2);
 
 pub(crate) struct WorkspaceSnapshot {
     root: PathBuf,
@@ -23,6 +25,33 @@ struct SnapshotFile {
     bytes: Vec<u8>,
     len: u64,
     modified: Option<SystemTime>,
+    #[cfg(unix)]
+    unix_meta: UnixFileMeta,
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct UnixFileMeta {
+    dev: u64,
+    ino: u64,
+    nlink: u64,
+    mode: u32,
+    ctime: i64,
+    ctime_nsec: i64,
+}
+
+#[cfg(unix)]
+impl UnixFileMeta {
+    fn from_metadata(metadata: &fs::Metadata) -> Self {
+        Self {
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+            nlink: metadata.nlink(),
+            mode: metadata.mode(),
+            ctime: metadata.ctime(),
+            ctime_nsec: metadata.ctime_nsec(),
+        }
+    }
 }
 
 struct ScanState<'a> {
@@ -34,6 +63,35 @@ struct ScanState<'a> {
     present: BTreeSet<PathBuf>,
     changed: Vec<PathBuf>,
     removed_any: bool,
+}
+
+/// Writes bytes to a scratch file without following symbolic links or shared
+/// hard links outside the temporary workspace.
+pub(crate) fn write_scratch_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    if let Ok(metadata) = fs::symlink_metadata(path) {
+        if !is_private_regular_file(&metadata) {
+            if metadata.file_type().is_dir() {
+                fs::remove_dir_all(path)?;
+            } else {
+                fs::remove_file(path)?;
+            }
+        }
+    }
+    fs::write(path, bytes)
+}
+
+fn is_private_regular_file(metadata: &fs::Metadata) -> bool {
+    if !metadata.file_type().is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        metadata.nlink() <= 1
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
 }
 
 impl WorkspaceSnapshot {
@@ -123,6 +181,8 @@ fn capture_entry(
             SnapshotEntry::File(SnapshotFile {
                 len: metadata.len(),
                 modified: metadata.modified().ok(),
+                #[cfg(unix)]
+                unix_meta: UnixFileMeta::from_metadata(&metadata),
                 bytes,
             }),
         );
@@ -154,10 +214,25 @@ fn scan_entry(path: &Path, state: &mut ScanState<'_>) -> Result<(), String> {
         return remove_path(path);
     };
     if state.skip_relative == Some(relative.as_path()) {
+        return verify_skipped_file(path, relative, expected, state);
+    }
+    verify_snapshot_entry(path, relative, expected, state)
+}
+
+fn verify_skipped_file(
+    path: &Path,
+    relative: PathBuf,
+    expected: &SnapshotEntry,
+    state: &mut ScanState<'_>,
+) -> Result<(), String> {
+    let metadata = fs::symlink_metadata(path)
+        .map_err(|error| format!("could not inspect {}: {error}", path.display()))?;
+    if matches!(expected, SnapshotEntry::File(_)) && is_private_regular_file(&metadata) {
         state.present.insert(relative);
         return Ok(());
     }
-    verify_snapshot_entry(path, relative, expected, state)
+    state.removed_any = true;
+    remove_path(path)
 }
 
 fn verify_snapshot_entry(
@@ -177,7 +252,7 @@ fn verify_snapshot_entry(
         SnapshotEntry::Symlink(target) if file_type.is_symlink() => {
             verify_snapshot_symlink(path, relative, target, state)
         }
-        SnapshotEntry::File(file) if file_type.is_file() => {
+        SnapshotEntry::File(file) if is_private_regular_file(&metadata) => {
             state.present.insert(relative.clone());
             if file_needs_restore(path, &metadata, file, state.now)? {
                 state.changed.push(relative);
@@ -217,7 +292,11 @@ fn file_needs_restore(
     if metadata.len() != expected.len || metadata.modified().ok() != expected.modified {
         return Ok(true);
     }
-    if expected.len <= INLINE_VERIFY_LIMIT && within_mtime_window(expected.modified, now) {
+    #[cfg(unix)]
+    if UnixFileMeta::from_metadata(metadata) != expected.unix_meta {
+        return Ok(true);
+    }
+    if within_safety_window(expected.modified, now) || !cfg!(unix) {
         let current = fs::read(path)
             .map_err(|error| format!("could not read {}: {error}", path.display()))?;
         return Ok(current != expected.bytes);
@@ -225,12 +304,12 @@ fn file_needs_restore(
     Ok(false)
 }
 
-fn within_mtime_window(modified: Option<SystemTime>, now: SystemTime) -> bool {
+fn within_safety_window(modified: Option<SystemTime>, now: SystemTime) -> bool {
     modified.is_none_or(|time| {
         now.duration_since(time).is_err_and(|_| true)
             || now
                 .duration_since(time)
-                .is_ok_and(|age| age < FAST_MTIME_SAFETY_WINDOW)
+                .is_ok_and(|age| age < COARSE_CLOCK_SAFETY_WINDOW)
     })
 }
 
@@ -243,7 +322,7 @@ fn restore_entries(
 ) -> Result<bool, String> {
     let mut restored_any = false;
     for (relative, entry) in entries.iter_mut() {
-        if skip_relative == Some(relative.as_path()) {
+        if skip_relative == Some(relative.as_path()) && present.contains(relative) {
             continue;
         }
         let missing = !present.contains(relative);
@@ -271,15 +350,31 @@ fn write_snapshot_entry(path: &Path, entry: &mut SnapshotEntry) -> Result<(), St
                 path.display()
             )
         }),
-        SnapshotEntry::File(file) => {
-            fs::write(path, &file.bytes)
-                .map_err(|error| format!("could not restore {}: {error}", path.display()))?;
-            file.modified = fs::symlink_metadata(path)
-                .ok()
-                .and_then(|meta| meta.modified().ok());
-            Ok(())
+        SnapshotEntry::File(file) => restore_snapshot_file(path, file),
+    }
+}
+
+fn restore_snapshot_file(path: &Path, file: &mut SnapshotFile) -> Result<(), String> {
+    write_scratch_file(path, &file.bytes)
+        .map_err(|error| format!("could not restore {}: {error}", path.display()))?;
+    #[cfg(unix)]
+    {
+        let permissions = fs::Permissions::from_mode(file.unix_meta.mode);
+        fs::set_permissions(path, permissions).map_err(|error| {
+            format!(
+                "could not restore permissions on {}: {error}",
+                path.display()
+            )
+        })?;
+    }
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        file.modified = meta.modified().ok();
+        #[cfg(unix)]
+        {
+            file.unix_meta = UnixFileMeta::from_metadata(&meta);
         }
     }
+    Ok(())
 }
 
 fn remove_path(path: &Path) -> Result<(), String> {
@@ -332,4 +427,62 @@ fn create_symlink(_target: &Path, _destination: &Path) -> io::Result<()> {
         io::ErrorKind::Unsupported,
         "symbolic links are not supported on this platform",
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{WorkspaceSnapshot, write_scratch_file};
+    use std::fs;
+    use std::path::Path;
+
+    #[cfg(unix)]
+    #[test]
+    fn restore_and_write_never_follow_symlinks_or_hardlinks_and_keep_mode() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("unix time")
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!(
+            "mutarust-snapshot-test-{}-{unique}",
+            std::process::id()
+        ));
+        let scratch = base.join("scratch");
+        let outside = base.join("outside.txt");
+        fs::create_dir_all(&scratch).expect("create scratch");
+        fs::write(&outside, b"user-source").expect("write outside");
+
+        let script = scratch.join("run.sh");
+        fs::write(&script, b"#!/bin/sh\necho ok\n").expect("write script");
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod script");
+
+        let target = scratch.join("lib.rs");
+        fs::write(&target, b"pub fn a() {}\n").expect("write target");
+
+        let mut snapshot = WorkspaceSnapshot::capture(&scratch, &[]).expect("capture");
+
+        fs::remove_file(&target).expect("rm target");
+        symlink(&outside, &target).expect("symlink target to outside");
+        assert!(
+            snapshot
+                .restore(Some(Path::new("lib.rs")))
+                .expect("restore skipped symlink")
+        );
+        write_scratch_file(&target, b"mutated").expect("write scratch target");
+        assert_eq!(fs::read(&outside).expect("read outside"), b"user-source");
+
+        fs::remove_file(&script).expect("rm script");
+        fs::hard_link(&outside, &script).expect("hardlink script to outside");
+        assert!(snapshot.restore(None).expect("restore hardlinked script"));
+        assert_eq!(fs::read(&outside).expect("read outside"), b"user-source");
+        let mode = fs::symlink_metadata(&script)
+            .expect("script meta")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o755);
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }
