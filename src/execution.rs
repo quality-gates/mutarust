@@ -3851,7 +3851,7 @@ fn test_candidate_with_scratch(
     let area = prepare_worker_scratch(scratch, &candidate.workspace, warm)?;
     let result = match &execution.command {
         TestCommand::Cargo => {
-            area.write_mutant(candidate)?;
+            write_scratch_mutant(area, candidate)?;
             let temporary = area.temporary.path().to_path_buf();
             let copied_workspace = area.copied_workspace.clone();
             run_mutant_cargo_tests(
@@ -3864,7 +3864,7 @@ fn test_candidate_with_scratch(
             )
         }
         TestCommand::Custom(command) => {
-            let sources = area.write_custom_mutant(candidate)?;
+            let sources = write_scratch_custom_mutant(area, candidate)?;
             let copied_workspace = area.copied_workspace.clone();
             run_custom_command(
                 command,
@@ -5607,40 +5607,40 @@ impl WorkerScratch {
         }
         Ok(self.dirty.as_mut().expect("dirty source must be populated"))
     }
+}
 
-    fn write_mutant(&mut self, candidate: &MutationCandidate) -> Result<(), RunError> {
-        let temporary = self.temporary.path().to_path_buf();
-        let dirty = self.ensure_dirty_for(&candidate.workspace, &candidate.source)?;
-        let mutant = apply_candidate_mutation(candidate, &dirty.original)?;
-        write_scratch_file(&temporary, &dirty.path, mutant.as_bytes()).map_err(|error| {
-            run_error(format!("could not write {}: {error}", dirty.path.display()))
-        })
-    }
+fn write_scratch_mutant(
+    scratch: &mut WorkerScratch,
+    candidate: &MutationCandidate,
+) -> Result<(), RunError> {
+    let temporary = scratch.temporary.path().to_path_buf();
+    let dirty = scratch.ensure_dirty_for(&candidate.workspace, &candidate.source)?;
+    let mutant = apply_candidate_mutation(candidate, &dirty.original)?;
+    write_scratch_file(&temporary, &dirty.path, mutant.as_bytes())
+        .map_err(|error| run_error(format!("could not write {}: {error}", dirty.path.display())))
+}
 
-    fn write_custom_mutant(
-        &mut self,
-        candidate: &MutationCandidate,
-    ) -> Result<CustomMutationSources, RunError> {
-        let temporary = self.temporary.path().to_path_buf();
-        let dirty = self.ensure_dirty_for(&candidate.workspace, &candidate.source)?;
-        let original = match &dirty.original_copy {
-            Some(existing) => existing.clone(),
-            None => {
-                let copy = temporary.join("original-source").join(&dirty.relative);
-                dirty.original_copy = Some(copy.clone());
-                copy
-            }
-        };
-        write_scratch_file(&temporary, &original, dirty.original.as_bytes()).map_err(|error| {
-            run_error(format!("could not write {}: {error}", original.display()))
-        })?;
-        let mutant = apply_candidate_mutation(candidate, &dirty.original)?;
-        let changed = dirty.path.clone();
-        write_scratch_file(&temporary, &changed, mutant.as_bytes()).map_err(|error| {
-            run_error(format!("could not write {}: {error}", changed.display()))
-        })?;
-        Ok(CustomMutationSources { original, changed })
-    }
+fn write_scratch_custom_mutant(
+    scratch: &mut WorkerScratch,
+    candidate: &MutationCandidate,
+) -> Result<CustomMutationSources, RunError> {
+    let temporary = scratch.temporary.path().to_path_buf();
+    let dirty = scratch.ensure_dirty_for(&candidate.workspace, &candidate.source)?;
+    let original = match &dirty.original_copy {
+        Some(existing) => existing.clone(),
+        None => {
+            let copy = temporary.join("original-source").join(&dirty.relative);
+            dirty.original_copy = Some(copy.clone());
+            copy
+        }
+    };
+    write_scratch_file(&temporary, &original, dirty.original.as_bytes())
+        .map_err(|error| run_error(format!("could not write {}: {error}", original.display())))?;
+    let mutant = apply_candidate_mutation(candidate, &dirty.original)?;
+    let changed = dirty.path.clone();
+    write_scratch_file(&temporary, &changed, mutant.as_bytes())
+        .map_err(|error| run_error(format!("could not write {}: {error}", changed.display())))?;
+    Ok(CustomMutationSources { original, changed })
 }
 
 struct MutationPlan {

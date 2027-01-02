@@ -135,7 +135,10 @@ fn write_progress_line(out: &mut impl Write, counters: &ProgressCounters) -> io:
 
 #[cfg(test)]
 mod tests {
-    use super::{ProgressCounters, write_progress_line};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use super::{ProgressCounters, ProgressMonitor, write_progress_line};
     use crate::execution::MutationState;
 
     #[test]
@@ -154,6 +157,19 @@ mod tests {
         assert_eq!(
             String::from_utf8(output).expect("progress line is UTF-8"),
             "\rProcessed 5 mutant(s) (1 killed, 1 escaped, 1 skipped, 1 not covered, 1 errored)"
+        );
+    }
+
+    #[test]
+    fn progress_monitor_wakes_and_stops_promptly_on_drop() {
+        let counters = Arc::new(ProgressCounters::new());
+        let monitor = ProgressMonitor::start(Arc::clone(&counters));
+        counters.record(MutationState::Killed);
+        let started = Instant::now();
+        drop(monitor);
+        assert!(
+            started.elapsed() < Duration::from_millis(80),
+            "dropping ProgressMonitor must wake the ticker before the next interval"
         );
     }
 }

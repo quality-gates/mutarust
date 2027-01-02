@@ -116,17 +116,6 @@ fn plan_from_window<F>(
 where
     F: FnMut(usize, &MutationChecksum) -> bool,
 {
-    if is_single_line_segment(segment) {
-        let after_single = [segment];
-        let changes = window_changes(before_window, &after_single, first)?;
-        return Some(finish_planned_evidence(
-            input,
-            &changes,
-            range,
-            seen_base_ids,
-            keep_candidate,
-        ));
-    }
     let after_window: Vec<&str> = segment.split_inclusive('\n').collect();
     let changes = window_changes(before_window, &after_window, first)?;
     Some(finish_planned_evidence(
@@ -199,13 +188,6 @@ where
         blacklist_checksum: checksum,
         diff: unified_diff(input.source_name, changes),
     })
-}
-
-fn is_single_line_segment(segment: &str) -> bool {
-    match segment.as_bytes().iter().position(|&byte| byte == b'\n') {
-        None => !segment.is_empty(),
-        Some(index) => index + 1 == segment.len(),
-    }
 }
 
 /// Build evidence for a mutation in `text`.
@@ -358,17 +340,6 @@ fn windowed_evidence(
     let (segment, window_end) =
         window_segment(lines.lines, lines.starts, &range, replacement, first, last);
     let before_window = &lines.lines[first..=window_end];
-    if is_single_line_segment(&segment) {
-        let after_single = [segment.as_str()];
-        let changes = window_changes(before_window, &after_single, first)?;
-        return Some(build_evidence(
-            source,
-            source_name,
-            mutator,
-            &changes,
-            location,
-        ));
-    }
     let after_window: Vec<&str> = segment.split_inclusive('\n').collect();
     let changes = window_changes(before_window, &after_window, first)?;
     Some(build_evidence(
@@ -568,29 +539,21 @@ fn consume_location(context: &mut md5::Context, location: Option<&Range<usize>>)
 }
 
 fn format_usize(mut value: usize, buffer: &mut [u8; 20]) -> &[u8] {
-    if value == 0 {
-        buffer[19] = b'0';
-        return &buffer[19..];
-    }
-    let mut cursor = 20;
-    while value > 0 {
+    let mut cursor = buffer.len();
+    loop {
         cursor -= 1;
         buffer[cursor] = b'0' + (value % 10) as u8;
         value /= 10;
+        if value == 0 {
+            return &buffer[cursor..];
+        }
     }
-    &buffer[cursor..]
 }
 
 fn unified_diff(source: &str, changes: &ChangedLines<'_>) -> String {
     use std::fmt::Write;
 
-    let body_len: usize = changes
-        .before
-        .iter()
-        .chain(changes.after.iter())
-        .map(|line| line.len() + 2)
-        .sum();
-    let mut diff = String::with_capacity(source.len() * 2 + body_len + 40);
+    let mut diff = String::new();
     diff.push_str("--- ");
     diff.push_str(source);
     diff.push_str("\n+++ ");
@@ -891,8 +854,106 @@ mod tests {
 
         let mut context = md5::Context::new();
         context.consume(b"diff");
+        consume_location(&mut context, Some(&(0..1)));
+        assert_eq!(context.finalize(), md5::compute(b"diff\x000:1"));
+
+        let mut context = md5::Context::new();
+        context.consume(b"diff");
         consume_location(&mut context, Some(&(4..12)));
         assert_eq!(context.finalize(), md5::compute(b"diff\x004:12"));
+    }
+
+    #[test]
+    fn plan_candidate_evidence_rehashes_colliding_base_ids_and_supports_filtering_and_fallback() {
+        use super::{EvidencePlanInput, plan_candidate_evidence};
+        use std::collections::HashSet;
+
+        let source = "fn checked() {\n    step();\n    step();\n}\n";
+        let first_start = source.find("step();").expect("first statement");
+        let second_start = source[first_start + 1..]
+            .find("step();")
+            .map(|offset| first_start + 1 + offset)
+            .expect("second statement");
+        let lines: Vec<&str> = source.split_inclusive('\n').collect();
+        let starts = line_starts(&lines);
+        let source_lines = SourceLines {
+            lines: &lines,
+            starts: &starts,
+        };
+        let mut seen = HashSet::new();
+
+        let first = plan_candidate_evidence(
+            &EvidencePlanInput {
+                source_rel: Path::new("src/lib.rs"),
+                source_name: "src/lib.rs",
+                mutator: "statement/remove",
+                mutation: &Mutation::new(first_start..first_start + "step();".len(), ""),
+                text: source,
+                source_lines,
+            },
+            &mut seen,
+            |line, _| line == 2,
+        )
+        .expect("first plan must emit evidence");
+        let second = plan_candidate_evidence(
+            &EvidencePlanInput {
+                source_rel: Path::new("src/lib.rs"),
+                source_name: "src/lib.rs",
+                mutator: "statement/remove",
+                mutation: &Mutation::new(second_start..second_start + "step();".len(), ""),
+                text: source,
+                source_lines,
+            },
+            &mut seen,
+            |line, _| line == 3,
+        )
+        .expect("second plan must emit evidence");
+        let filtered_out = plan_candidate_evidence(
+            &EvidencePlanInput {
+                source_rel: Path::new("src/lib.rs"),
+                source_name: "src/lib.rs",
+                mutator: "statement/remove",
+                mutation: &Mutation::new(first_start..first_start + "step();".len(), ""),
+                text: source,
+                source_lines,
+            },
+            &mut seen,
+            |_, _| false,
+        );
+        let invalid_fallback = plan_candidate_evidence(
+            &EvidencePlanInput {
+                source_rel: Path::new("src/lib.rs"),
+                source_name: "src/lib.rs",
+                mutator: "statement/remove",
+                mutation: &Mutation::new(source.len() + 1..source.len() + 1, ""),
+                text: source,
+                source_lines,
+            },
+            &mut seen,
+            |line, _| line == 1,
+        )
+        .expect("invalid range must fall back to full text");
+        let newline_fallback = plan_candidate_evidence(
+            &EvidencePlanInput {
+                source_rel: Path::new("src/lib.rs"),
+                source_name: "src/lib.rs",
+                mutator: "statement/remove",
+                mutation: &Mutation::new(first_start..first_start + "step();\n".len(), ""),
+                text: source,
+                source_lines,
+            },
+            &mut seen,
+            |_, _| true,
+        )
+        .expect("newline deletion must produce evidence via full text fallback");
+
+        assert!(filtered_out.is_none());
+        assert_eq!(first.line, 2);
+        assert_eq!(second.line, 3);
+        assert_ne!(first.stable_id, second.stable_id);
+        assert_ne!(first.blacklist_checksum, second.blacklist_checksum);
+        assert_eq!(invalid_fallback.line, 1);
+        assert!(newline_fallback.diff.contains("-    step();"));
     }
 
     #[test]
